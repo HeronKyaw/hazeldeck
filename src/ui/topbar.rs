@@ -1737,19 +1737,22 @@ fn paint_topbar(hwnd: HWND) {
 
             // CENTER ZONE: Clock (when center_clock = true)
             if inst.cfg.center_clock {
-                let cl = w * 0.40;
-                let cr = w * 0.60;
-                inst.hits.push(((cl, cr), TopBarHit::Clock));
-                draw_btn_bg(TopBarHit::Clock, w * 0.5 - 78.0, w * 0.5 + 78.0, false);
+                let half_w = (((inst.clock_text.chars().count() as f32) * 6.8 + 22.0)
+                    .clamp(84.0, 220.0))
+                    * 0.5;
+                let pill_l = (w * 0.5 - half_w).max(w * 0.30);
+                let pill_r = (w * 0.5 + half_w).min(w * 0.70);
+                inst.hits.push(((pill_l, pill_r), TopBarHit::Clock));
+                draw_btn_bg(TopBarHit::Clock, pill_l, pill_r, false);
                 if let Some(pb) = tp.as_ref() {
                     let clock_w: Vec<u16> = inst.clock_text.encode_utf16().collect();
                     rt.DrawText(
                         &clock_w,
                         &center_fmt,
                         &D2D_RECT_F {
-                            left: cl,
+                            left: pill_l,
                             top: 0.0,
-                            right: cr,
+                            right: pill_r,
                             bottom: h,
                         },
                         pb,
