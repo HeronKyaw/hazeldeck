@@ -1,5 +1,6 @@
 pub mod capture;
 pub mod markup;
+pub mod record;
 
 use std::cell::RefCell;
 use std::fs;
@@ -13,7 +14,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ROUNDED_RECT, ID2D1Bitmap, ID2D1HwndRenderTarget,
+    D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1Bitmap, ID2D1HwndRenderTarget,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -39,6 +40,7 @@ use windows::core::w;
 use crate::config::{BackdropMode, ScreenshotConfig, ScreenshotFormat};
 use crate::platform::dpi::{dip_to_px, px_to_dip};
 use crate::platform::monitors::{MonitorInfo, resolve_active_monitor};
+use crate::platform::win_events::launch_path;
 use crate::state::ShellState;
 
 use super::d2d::{D2dContext, draw_fluent_glyph, to_d2d_color};
@@ -52,22 +54,31 @@ use capture::{
     enumerate_capturable_windows, open_folder_in_explorer, resolve_save_dir, reveal_in_explorer,
     save_captured_image, virtual_screen_rect,
 };
+use record::ScreenRecorder;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const THUMB_TIMER_ID: usize = 81;
 const TOOLBAR_DELAY_TIMER_ID: usize = 82;
+const TOOLBAR_ANIM_TIMER_ID: usize = 83;
+const THUMB_ANIM_TIMER_ID: usize = 84;
+const REC_TICK_TIMER_ID: usize = 85;
+const OVERLAY_ANIM_TIMER_ID: usize = 86;
 
-const THUMB_W_DIP: f32 = 246.0;
-const THUMB_H_DIP: f32 = 158.0;
+const THUMB_W_DIP: f32 = 256.0;
+const THUMB_H_DIP: f32 = 166.0;
 const THUMB_MARGIN_DIP: f32 = 18.0;
 
-const TOOLBAR_W_DIP: f32 = 468.0;
-const TOOLBAR_H_DIP: f32 = 62.0;
+const TOOLBAR_W_DIP: f32 = 576.0;
+const TOOLBAR_H_DIP: f32 = 66.0;
+
+const REC_PILL_W_DIP: f32 = 248.0;
+const REC_PILL_H_DIP: f32 = 44.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OverlayMode {
     Region,
     Window,
+    RecordRegion,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +86,8 @@ enum DelayedAction {
     FullScreen,
     Region,
     Window,
+    RecordScreen,
+    RecordRegion,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +95,8 @@ enum ToolbarBtn {
     EntireScreen,
     Window,
     Selection,
+    RecordScreen,
+    RecordArea,
     TimerCycle,
     ToggleCursor,
     ToggleShadow,
@@ -96,12 +111,23 @@ enum ThumbAction {
     Markup,
     Reveal,
     Delete,
+    ConfirmDeleteYes,
+    ConfirmDeleteCancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecPillHit {
+    Stop,
+    OpenFolder,
+    Play,
+    Close,
 }
 
 struct OverlayState {
     hwnd: HWND,
     label_fmt: IDWriteTextFormat,
     icon_fmt: IDWriteTextFormat,
+    bar_icon_fmt: IDWriteTextFormat,
     target: Option<ID2D1HwndRenderTarget>,
     bg_bitmap: Option<ID2D1Bitmap>,
     virtual_rect: RECT,
@@ -112,6 +138,9 @@ struct OverlayState {
     start_px: (i32, i32),
     cur_px: (i32, i32),
     hovered_window_idx: Option<usize>,
+    hovered_bar_btn: Option<ToolbarBtn>,
+    bar_hover_anim: f32,
+    bar_hits: Vec<(D2D_RECT_F, ToolbarBtn)>,
     tokens: FluentTokens,
     config: ScreenshotConfig,
     active_monitor: MonitorInfo,
@@ -134,6 +163,7 @@ struct ToolbarState {
     countdown_remaining: u8,
     pending_action: Option<DelayedAction>,
     hovered_btn: Option<ToolbarBtn>,
+    hover_anim: f32,
     hits: Vec<(D2D_RECT_F, ToolbarBtn)>,
 }
 
@@ -150,32 +180,55 @@ struct ThumbState {
     monitor: MonitorInfo,
     image: Option<CapturedImage>,
     saved_path: Option<PathBuf>,
+    save_dir: PathBuf,
     format: ScreenshotFormat,
     visible: bool,
     hovered: bool,
     tracking_mouse: bool,
     hovered_action: Option<ThumbAction>,
+    hover_anim: f32,
+    confirm_delete: bool,
     action_hits: Vec<(D2D_RECT_F, ThumbAction)>,
     shown_at: Instant,
     timeout_ms: u32,
     copied_flash: bool,
 }
 
+struct RecordingPillState {
+    hwnd: HWND,
+    d2d: D2dContext,
+    label_fmt: IDWriteTextFormat,
+    icon_fmt: IDWriteTextFormat,
+    target: Option<ID2D1HwndRenderTarget>,
+    dpi: u32,
+    tokens: FluentTokens,
+    backdrop: BackdropMode,
+    monitor: MonitorInfo,
+    recorder: Option<ScreenRecorder>,
+    finished_path: Option<PathBuf>,
+    finished_at: Option<Instant>,
+    pulse_phase: f32,
+    hovered_hit: Option<RecPillHit>,
+    hits: Vec<(D2D_RECT_F, RecPillHit)>,
+    visible: bool,
+}
+
 thread_local! {
     static OVERLAY_STATE: RefCell<Option<OverlayState>> = const { RefCell::new(None) };
     static TOOLBAR_STATE: RefCell<Option<ToolbarState>> = const { RefCell::new(None) };
     static THUMB_STATE: RefCell<Option<ThumbState>> = const { RefCell::new(None) };
+    static REC_STATE: RefCell<Option<RecordingPillState>> = const { RefCell::new(None) };
 }
 
-/// Manages macOS-style screenshot capture (Ctrl+Shift+3 / 4 / 5), floating toolbar,
-/// bottom-right preview thumbnail, and lazy Quick Markup editor.
+/// Manages macOS-style screenshot & screen recording (Ctrl+Shift+3 / 4 / 5), floating toolbar,
+/// bottom-right preview thumbnail, live recording pill, and lazy Quick Markup editor.
 pub struct ScreenshotSurface {
     d2d: D2dContext,
 }
 
 impl ScreenshotSurface {
     pub fn init(d2d: D2dContext, state: &ShellState) -> windows::core::Result<Self> {
-        let label_fmt = d2d.create_text_format_weighted(11.0, true)?;
+        let label_fmt = d2d.create_text_format_weighted(10.5, true)?;
         let icon_fmt = d2d.create_icon_format(16.0)?;
         unsafe {
             let _ = label_fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -208,6 +261,7 @@ impl ScreenshotSurface {
             countdown_remaining: 0,
             pending_action: None,
             hovered_btn: None,
+            hover_anim: 0.0,
             hits: Vec::new(),
         };
         TOOLBAR_STATE.with(|cell| *cell.borrow_mut() = Some(tb_state));
@@ -217,27 +271,52 @@ impl ScreenshotSurface {
         let th_state = ThumbState {
             hwnd: thumb_hwnd,
             d2d: d2d.clone(),
-            label_fmt,
-            icon_fmt,
+            label_fmt: label_fmt.clone(),
+            icon_fmt: icon_fmt.clone(),
             target: None,
             bitmap: None,
             dpi: monitor.dpi.max(96),
             tokens: state.tokens,
             backdrop: state.config.general.backdrop,
-            monitor,
+            monitor: monitor.clone(),
             image: None,
             saved_path: None,
+            save_dir: resolve_save_dir(&state.config.screenshot.save_dir),
             format: state.config.screenshot.format,
             visible: false,
             hovered: false,
             tracking_mouse: false,
             hovered_action: None,
+            hover_anim: 0.0,
+            confirm_delete: false,
             action_hits: Vec::new(),
             shown_at: Instant::now(),
             timeout_ms: state.config.screenshot.thumbnail_timeout_ms,
             copied_flash: false,
         };
         THUMB_STATE.with(|cell| *cell.borrow_mut() = Some(th_state));
+
+        // Create hidden floating Recording Pill window
+        let rec_hwnd = create_tool_window(w!("HazelDeck_ScreenRecorderPill"), rec_pill_wndproc)?;
+        let rec_state = RecordingPillState {
+            hwnd: rec_hwnd,
+            d2d: d2d.clone(),
+            label_fmt,
+            icon_fmt,
+            target: None,
+            dpi: monitor.dpi.max(96),
+            tokens: state.tokens,
+            backdrop: state.config.general.backdrop,
+            monitor,
+            recorder: None,
+            finished_path: None,
+            finished_at: None,
+            pulse_phase: 0.0,
+            hovered_hit: None,
+            hits: Vec::new(),
+            visible: false,
+        };
+        REC_STATE.with(|cell| *cell.borrow_mut() = Some(rec_state));
 
         Ok(Self { d2d })
     }
@@ -255,7 +334,14 @@ impl ScreenshotSurface {
                 s.tokens = state.tokens;
                 s.backdrop = state.config.general.backdrop;
                 s.format = state.config.screenshot.format;
+                s.save_dir = resolve_save_dir(&state.config.screenshot.save_dir);
                 s.timeout_ms = state.config.screenshot.thumbnail_timeout_ms;
+            }
+        });
+        REC_STATE.with(|cell| {
+            if let Some(s) = cell.borrow_mut().as_mut() {
+                s.tokens = state.tokens;
+                s.backdrop = state.config.general.backdrop;
             }
         });
     }
@@ -293,7 +379,7 @@ impl ScreenshotSurface {
         }
     }
 
-    /// `Ctrl+Shift+4`: Interactive region/window capture overlay (`Space` toggles Window mode).
+    /// `Ctrl+Shift+4`: Interactive region/window capture overlay (with live mode-switcher pill).
     pub fn start_region_capture(&self, state: &ShellState) {
         if !state.config.screenshot.enabled {
             return;
@@ -317,9 +403,14 @@ impl ScreenshotSurface {
         );
     }
 
-    /// `Ctrl+Shift+5`: Toggle the floating macOS-style Screenshot Toolbar.
+    /// `Ctrl+Shift+5`: Toggle the floating macOS-style Screenshot & Recording Toolbar.
+    /// If a screen recording is currently active, pressing `Ctrl+Shift+5` stops it immediately.
     pub fn toggle_toolbar(&self, state: &ShellState) {
         if !state.config.screenshot.enabled {
+            return;
+        }
+        if is_recording_active() {
+            stop_active_recording();
             return;
         }
         let monitor = resolve_active_monitor(
@@ -341,6 +432,7 @@ impl ScreenshotSurface {
                 s.countdown_remaining = 0;
                 unsafe {
                     let _ = KillTimer(s.hwnd, TOOLBAR_DELAY_TIMER_ID);
+                    let _ = KillTimer(s.hwnd, TOOLBAR_ANIM_TIMER_ID);
                     let _ = ShowWindow(s.hwnd, SW_HIDE);
                 }
                 return;
@@ -353,6 +445,8 @@ impl ScreenshotSurface {
             s.visible = true;
             s.pending_action = None;
             s.countdown_remaining = 0;
+            s.hovered_btn = None;
+            s.hover_anim = 0.0;
 
             let w_px = dip_to_px(TOOLBAR_W_DIP as i32, s.dpi);
             let h_px = dip_to_px(TOOLBAR_H_DIP as i32, s.dpi);
@@ -386,6 +480,16 @@ impl Drop for ScreenshotSurface {
     fn drop(&mut self) {
         close_overlay();
         markup::close_markup_editor();
+        REC_STATE.with(|cell| {
+            if let Some(mut s) = cell.borrow_mut().take() {
+                if let Some(rec) = s.recorder.take() {
+                    let _ = rec.stop();
+                }
+                unsafe {
+                    let _ = DestroyWindow(s.hwnd);
+                }
+            }
+        });
         TOOLBAR_STATE.with(|cell| {
             if let Some(s) = cell.borrow_mut().take() {
                 unsafe {
@@ -461,6 +565,7 @@ fn hide_toolbar() {
             s.countdown_remaining = 0;
             unsafe {
                 let _ = KillTimer(s.hwnd, TOOLBAR_DELAY_TIMER_ID);
+                let _ = KillTimer(s.hwnd, TOOLBAR_ANIM_TIMER_ID);
                 let _ = ShowWindow(s.hwnd, SW_HIDE);
             }
         }
@@ -471,8 +576,10 @@ fn hide_thumbnail() {
     THUMB_STATE.with(|cell| {
         if let Some(s) = cell.borrow_mut().as_mut() {
             s.visible = false;
+            s.confirm_delete = false;
             unsafe {
                 let _ = KillTimer(s.hwnd, THUMB_TIMER_ID);
+                let _ = KillTimer(s.hwnd, THUMB_ANIM_TIMER_ID);
                 let _ = ShowWindow(s.hwnd, SW_HIDE);
             }
         }
@@ -483,10 +590,131 @@ fn close_overlay() {
     let hwnd = OVERLAY_STATE.with(|cell| cell.borrow_mut().take().map(|s| s.hwnd));
     if let Some(h) = hwnd {
         unsafe {
+            let _ = KillTimer(h, OVERLAY_ANIM_TIMER_ID);
             let _ = ReleaseCapture();
             let _ = DestroyWindow(h);
         }
     }
+}
+
+fn is_recording_active() -> bool {
+    REC_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map_or(false, |s| s.recorder.is_some())
+    })
+}
+
+fn start_screen_recording(
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    cfg: &ScreenshotConfig,
+    monitor: &MonitorInfo,
+    tokens: FluentTokens,
+    backdrop: BackdropMode,
+) {
+    hide_toolbar();
+    hide_thumbnail();
+    close_overlay();
+
+    let save_dir = resolve_save_dir(&cfg.save_dir);
+    let recorder = match ScreenRecorder::start(
+        left,
+        top,
+        width,
+        height,
+        cfg.include_cursor,
+        save_dir,
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            warn!(error = %err, "failed to start screen recording");
+            return;
+        }
+    };
+
+    REC_STATE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(s) = borrow.as_mut() else {
+            return;
+        };
+        if let Some(prev) = s.recorder.take() {
+            let _ = prev.stop();
+        }
+        s.monitor = monitor.clone();
+        s.dpi = monitor.dpi.max(96);
+        s.tokens = tokens;
+        s.backdrop = backdrop;
+        s.recorder = Some(recorder);
+        s.finished_path = None;
+        s.finished_at = None;
+        s.pulse_phase = 0.0;
+        s.hovered_hit = None;
+        s.visible = true;
+
+        let w_px = dip_to_px(REC_PILL_W_DIP as i32, s.dpi);
+        let h_px = dip_to_px(REC_PILL_H_DIP as i32, s.dpi);
+        let left_px = monitor.work_area.left + (monitor.work_area.width() - w_px) / 2;
+        let top_px = monitor.work_area.top + dip_to_px(12, s.dpi);
+
+        apply_dwm_surface_style(s.hwnd, s.tokens.is_dark, s.backdrop);
+        s.target = s
+            .d2d
+            .create_hwnd_target(s.hwnd, w_px as u32, h_px as u32, s.dpi)
+            .ok();
+
+        unsafe {
+            let _ = SetWindowPos(
+                s.hwnd,
+                HWND_TOPMOST,
+                left_px,
+                top_px,
+                w_px,
+                h_px,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(s.hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetTimer(s.hwnd, REC_TICK_TIMER_ID, 50, None);
+            let _ = InvalidateRect(s.hwnd, None, false);
+        }
+    });
+}
+
+fn stop_active_recording() {
+    let rec_opt = REC_STATE.with(|cell| {
+        cell.borrow_mut()
+            .as_mut()
+            .and_then(|s| s.recorder.take())
+    });
+    if let Some(rec) = rec_opt {
+        let finished = rec.stop().ok();
+        REC_STATE.with(|cell| {
+            if let Some(s) = cell.borrow_mut().as_mut() {
+                s.finished_path = finished;
+                s.finished_at = Some(Instant::now());
+                s.hovered_hit = None;
+                unsafe {
+                    let _ = InvalidateRect(s.hwnd, None, false);
+                }
+            }
+        });
+    }
+}
+
+fn hide_rec_pill() {
+    REC_STATE.with(|cell| {
+        if let Some(s) = cell.borrow_mut().as_mut() {
+            s.visible = false;
+            s.finished_path = None;
+            s.finished_at = None;
+            unsafe {
+                let _ = KillTimer(s.hwnd, REC_TICK_TIMER_ID);
+                let _ = ShowWindow(s.hwnd, SW_HIDE);
+            }
+        }
+    });
 }
 
 fn start_capture_overlay(
@@ -513,11 +741,15 @@ fn start_capture_overlay(
     let exclude: Vec<isize> = Vec::new();
     let windows = enumerate_capturable_windows(&exclude);
 
-    let label_fmt = match d2d.create_text_format_weighted(12.0, true) {
+    let label_fmt = match d2d.create_text_format_weighted(11.0, true) {
         Ok(f) => f,
         Err(_) => return,
     };
     let icon_fmt = match d2d.create_icon_format(24.0) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let bar_icon_fmt = match d2d.create_icon_format(16.0) {
         Ok(f) => f,
         Err(_) => return,
     };
@@ -566,6 +798,7 @@ fn start_capture_overlay(
         hwnd,
         label_fmt,
         icon_fmt,
+        bar_icon_fmt,
         target,
         bg_bitmap: None,
         virtual_rect: vr,
@@ -576,6 +809,9 @@ fn start_capture_overlay(
         start_px: (0, 0),
         cur_px: (vw / 2, vh / 2),
         hovered_window_idx: None,
+        hovered_bar_btn: None,
+        bar_hover_anim: 0.0,
+        bar_hits: Vec::new(),
         tokens,
         config,
         active_monitor,
@@ -603,8 +839,8 @@ fn finalize_capture(
         copy_image_to_clipboard(&img);
     }
 
+    let dir = resolve_save_dir(&cfg.save_dir);
     let saved_path = if cfg.auto_save {
-        let dir = resolve_save_dir(&cfg.save_dir);
         let path = build_screenshot_path(&dir, cfg.format);
         match save_captured_image(&img, &path, cfg.format) {
             Ok(()) => Some(path),
@@ -618,13 +854,14 @@ fn finalize_capture(
     };
 
     if cfg.show_floating_thumbnail {
-        show_thumbnail(img, saved_path, cfg, monitor, tokens, backdrop);
+        show_thumbnail(img, saved_path, dir, cfg, monitor, tokens, backdrop);
     }
 }
 
 fn show_thumbnail(
     img: CapturedImage,
     saved_path: Option<PathBuf>,
+    save_dir: PathBuf,
     cfg: &ScreenshotConfig,
     monitor: &MonitorInfo,
     tokens: FluentTokens,
@@ -641,11 +878,14 @@ fn show_thumbnail(
         s.backdrop = backdrop;
         s.image = Some(img);
         s.saved_path = saved_path;
+        s.save_dir = save_dir;
         s.format = cfg.format;
         s.bitmap = None;
         s.visible = true;
         s.hovered = false;
         s.hovered_action = None;
+        s.hover_anim = 0.0;
+        s.confirm_delete = false;
         s.copied_flash = cfg.copy_to_clipboard;
         s.shown_at = Instant::now();
         s.timeout_ms = cfg.thumbnail_timeout_ms;
@@ -680,7 +920,7 @@ fn show_thumbnail(
 }
 
 // ---------------------------------------------------------------------------
-// 1. Full-Screen Selection / Window Capture Overlay
+// 1. Full-Screen Selection / Window / Record-Area Overlay (with Live Mode Bar)
 // ---------------------------------------------------------------------------
 
 impl OverlayState {
@@ -724,11 +964,13 @@ impl OverlayState {
 
     fn paint(&mut self) {
         self.ensure_bg_bitmap();
+        self.bar_hits.clear();
         let Some(rt) = self.target.as_ref() else {
             return;
         };
         let w = self.snapshot.width as f32;
         let h = self.snapshot.height as f32;
+        let tokens = self.tokens;
 
         unsafe {
             rt.BeginDraw();
@@ -739,7 +981,6 @@ impl OverlayState {
                 bottom: h,
             };
 
-            // Draw frozen desktop screenshot
             if let Some(bmp) = &self.bg_bitmap {
                 rt.DrawBitmap(
                     bmp,
@@ -759,81 +1000,56 @@ impl OverlayState {
             let scrim_brush = rt.CreateSolidColorBrush(&to_d2d_color(scrim), None).ok();
 
             match self.mode {
-                OverlayMode::Region => {
+                OverlayMode::Region | OverlayMode::RecordRegion => {
+                    let is_rec = self.mode == OverlayMode::RecordRegion;
                     if self.dragging {
                         let lx = self.start_px.0.min(self.cur_px.0).max(0) as f32;
                         let ty = self.start_px.1.min(self.cur_px.1).max(0) as f32;
                         let rx = self.start_px.0.max(self.cur_px.0).min(w as i32) as f32;
                         let by = self.start_px.1.max(self.cur_px.1).min(h as i32) as f32;
 
-                        // Dim 4 strips around the selection so the selected region stays 100% crisp
                         if let Some(sb) = &scrim_brush {
                             rt.FillRectangle(
-                                &D2D_RECT_F {
-                                    left: 0.0,
-                                    top: 0.0,
-                                    right: w,
-                                    bottom: ty,
-                                },
+                                &D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: ty },
                                 sb,
                             );
                             rt.FillRectangle(
-                                &D2D_RECT_F {
-                                    left: 0.0,
-                                    top: by,
-                                    right: w,
-                                    bottom: h,
-                                },
+                                &D2D_RECT_F { left: 0.0, top: by, right: w, bottom: h },
                                 sb,
                             );
                             rt.FillRectangle(
-                                &D2D_RECT_F {
-                                    left: 0.0,
-                                    top: ty,
-                                    right: lx,
-                                    bottom: by,
-                                },
+                                &D2D_RECT_F { left: 0.0, top: ty, right: lx, bottom: by },
                                 sb,
                             );
                             rt.FillRectangle(
-                                &D2D_RECT_F {
-                                    left: rx,
-                                    top: ty,
-                                    right: w,
-                                    bottom: by,
-                                },
+                                &D2D_RECT_F { left: rx, top: ty, right: w, bottom: by },
                                 sb,
                             );
                         }
 
-                        // Crisp white + accent selection frame
-                        if let Ok(border) = rt.CreateSolidColorBrush(
-                            &to_d2d_color(ColorRgba {
-                                r: 1.0,
-                                g: 1.0,
-                                b: 1.0,
-                                a: 0.94,
-                            }),
-                            None,
-                        ) {
+                        let border_col = if is_rec {
+                            tokens.danger
+                        } else {
+                            ColorRgba { r: 1.0, g: 1.0, b: 1.0, a: 0.94 }
+                        };
+                        if let Ok(border) = rt.CreateSolidColorBrush(&to_d2d_color(border_col), None)
+                        {
                             rt.DrawRectangle(
-                                &D2D_RECT_F {
-                                    left: lx,
-                                    top: ty,
-                                    right: rx,
-                                    bottom: by,
-                                },
+                                &D2D_RECT_F { left: lx, top: ty, right: rx, bottom: by },
                                 &border,
-                                1.5,
+                                if is_rec { 2.0 } else { 1.5 },
                                 None,
                             );
                         }
 
-                        // Dimension pill near cursor
                         let sel_w = (rx - lx).round() as i32;
                         let sel_h = (by - ty).round() as i32;
-                        let label = format!("{sel_w} × {sel_h}");
-                        let pill_w = 96.0;
+                        let label = if is_rec {
+                            format!("REC {sel_w} × {sel_h}")
+                        } else {
+                            format!("{sel_w} × {sel_h}")
+                        };
+                        let pill_w = 112.0;
                         let pill_h = 26.0;
                         let px = (rx + 10.0).min(w - pill_w - 12.0).max(12.0);
                         let py = (by + 10.0).min(h - pill_h - 12.0).max(12.0);
@@ -842,32 +1058,32 @@ impl OverlayState {
                         if let Some(sb) = &scrim_brush {
                             rt.FillRectangle(&full, sb);
                         }
-                        // Subtle crosshair guide lines
-                        let cx = self.cur_px.0 as f32;
-                        let cy = self.cur_px.1 as f32;
-                        if let Ok(guide) = rt.CreateSolidColorBrush(
-                            &to_d2d_color(ColorRgba {
-                                r: 1.0,
-                                g: 1.0,
-                                b: 1.0,
-                                a: 0.35,
-                            }),
-                            None,
-                        ) {
-                            rt.DrawLine(
-                                D2D_POINT_2F { x: cx, y: 0.0 },
-                                D2D_POINT_2F { x: cx, y: h },
-                                &guide,
-                                1.0,
-                                None,
-                            );
-                            rt.DrawLine(
-                                D2D_POINT_2F { x: 0.0, y: cy },
-                                D2D_POINT_2F { x: w, y: cy },
-                                &guide,
-                                1.0,
-                                None,
-                            );
+                        if self.hovered_bar_btn.is_none() {
+                            let cx = self.cur_px.0 as f32;
+                            let cy = self.cur_px.1 as f32;
+                            let guide_col = if is_rec {
+                                tokens.danger.with_alpha(0.55)
+                            } else {
+                                ColorRgba { r: 1.0, g: 1.0, b: 1.0, a: 0.35 }
+                            };
+                            if let Ok(guide) =
+                                rt.CreateSolidColorBrush(&to_d2d_color(guide_col), None)
+                            {
+                                rt.DrawLine(
+                                    D2D_POINT_2F { x: cx, y: 0.0 },
+                                    D2D_POINT_2F { x: cx, y: h },
+                                    &guide,
+                                    1.0,
+                                    None,
+                                );
+                                rt.DrawLine(
+                                    D2D_POINT_2F { x: 0.0, y: cy },
+                                    D2D_POINT_2F { x: w, y: cy },
+                                    &guide,
+                                    1.0,
+                                    None,
+                                );
+                            }
                         }
                     }
                 }
@@ -875,100 +1091,262 @@ impl OverlayState {
                     if let Some(sb) = &scrim_brush {
                         rt.FillRectangle(&full, sb);
                     }
-                    if let Some(idx) = self.hovered_window_idx {
-                        if let Some(win) = self.windows.get(idx) {
-                            let r = D2D_RECT_F {
-                                left: (win.rect.left - self.virtual_rect.left) as f32,
-                                top: (win.rect.top - self.virtual_rect.top) as f32,
-                                right: (win.rect.right - self.virtual_rect.left) as f32,
-                                bottom: (win.rect.bottom - self.virtual_rect.top) as f32,
-                            };
-                            // Highlighted window tint (macOS blue glass highlight)
-                            if let Ok(tint) = rt.CreateSolidColorBrush(
-                                &to_d2d_color(self.tokens.accent.with_alpha(0.24)),
-                                None,
-                            ) {
-                                rt.FillRoundedRectangle(
-                                    &D2D1_ROUNDED_RECT {
-                                        rect: r,
-                                        radiusX: 10.0,
-                                        radiusY: 10.0,
-                                    },
-                                    &tint,
-                                );
-                            }
-                            if let Ok(border) = rt.CreateSolidColorBrush(
-                                &to_d2d_color(self.tokens.accent.with_alpha(0.95)),
-                                None,
-                            ) {
-                                rt.DrawRoundedRectangle(
-                                    &D2D1_ROUNDED_RECT {
-                                        rect: r,
-                                        radiusX: 10.0,
-                                        radiusY: 10.0,
-                                    },
-                                    &border,
-                                    2.5,
+                    if self.hovered_bar_btn.is_none() {
+                        if let Some(idx) = self.hovered_window_idx {
+                            if let Some(win) = self.windows.get(idx) {
+                                let r = D2D_RECT_F {
+                                    left: (win.rect.left - self.virtual_rect.left) as f32,
+                                    top: (win.rect.top - self.virtual_rect.top) as f32,
+                                    right: (win.rect.right - self.virtual_rect.left) as f32,
+                                    bottom: (win.rect.bottom - self.virtual_rect.top) as f32,
+                                };
+                                if let Ok(tint) = rt.CreateSolidColorBrush(
+                                    &to_d2d_color(tokens.accent.with_alpha(0.24)),
                                     None,
-                                );
-                            }
-                            // Centered camera icon badge
-                            let cx = (r.left + r.right) * 0.5;
-                            let cy = (r.top + r.bottom) * 0.5;
-                            let cam_rect = D2D_RECT_F {
-                                left: cx - 28.0,
-                                top: cy - 28.0,
-                                right: cx + 28.0,
-                                bottom: cy + 28.0,
-                            };
-                            if let Ok(bg) = rt.CreateSolidColorBrush(
-                                &to_d2d_color(ColorRgba {
-                                    r: 0.08,
-                                    g: 0.10,
-                                    b: 0.14,
-                                    a: 0.86,
-                                }),
-                                None,
-                            ) {
-                                rt.FillRoundedRectangle(
-                                    &D2D1_ROUNDED_RECT {
-                                        rect: cam_rect,
-                                        radiusX: 28.0,
-                                        radiusY: 28.0,
-                                    },
-                                    &bg,
-                                );
-                            }
-                            if let Ok(fg) = rt.CreateSolidColorBrush(
-                                &to_d2d_color(ColorRgba {
-                                    r: 1.0,
-                                    g: 1.0,
-                                    b: 1.0,
-                                    a: 0.96,
-                                }),
-                                None,
-                            ) {
-                                draw_fluent_glyph(rt, &self.icon_fmt, &fg, '\u{E722}', cam_rect);
+                                ) {
+                                    rt.FillRoundedRectangle(
+                                        &D2D1_ROUNDED_RECT {
+                                            rect: r,
+                                            radiusX: 10.0,
+                                            radiusY: 10.0,
+                                        },
+                                        &tint,
+                                    );
+                                }
+                                if let Ok(border) = rt.CreateSolidColorBrush(
+                                    &to_d2d_color(tokens.accent.with_alpha(0.95)),
+                                    None,
+                                ) {
+                                    rt.DrawRoundedRectangle(
+                                        &D2D1_ROUNDED_RECT {
+                                            rect: r,
+                                            radiusX: 10.0,
+                                            radiusY: 10.0,
+                                        },
+                                        &border,
+                                        2.5,
+                                        None,
+                                    );
+                                }
+                                let cx = (r.left + r.right) * 0.5;
+                                let cy = (r.top + r.bottom) * 0.5;
+                                let cam_rect = D2D_RECT_F {
+                                    left: cx - 28.0,
+                                    top: cy - 28.0,
+                                    right: cx + 28.0,
+                                    bottom: cy + 28.0,
+                                };
+                                if let Ok(bg) = rt.CreateSolidColorBrush(
+                                    &to_d2d_color(ColorRgba {
+                                        r: 0.08,
+                                        g: 0.10,
+                                        b: 0.14,
+                                        a: 0.86,
+                                    }),
+                                    None,
+                                ) {
+                                    rt.FillRoundedRectangle(
+                                        &D2D1_ROUNDED_RECT {
+                                            rect: cam_rect,
+                                            radiusX: 28.0,
+                                            radiusY: 28.0,
+                                        },
+                                        &bg,
+                                    );
+                                }
+                                if let Ok(fg) = rt.CreateSolidColorBrush(
+                                    &to_d2d_color(ColorRgba {
+                                        r: 1.0,
+                                        g: 1.0,
+                                        b: 1.0,
+                                        a: 0.96,
+                                    }),
+                                    None,
+                                ) {
+                                    draw_fluent_glyph(rt, &self.icon_fmt, &fg, '\u{E722}', cam_rect);
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // Bottom-center instruction hint pill on the active monitor
-            let hint = match self.mode {
-                OverlayMode::Region => {
-                    "Drag to capture selection  ·  Space: Window mode  ·  Esc: Cancel"
+            // Interactive bottom mode-switcher glass pill (so user can switch modes freely anytime!)
+            if !self.dragging {
+                let scale = (self.active_monitor.dpi.max(96) as f32) / 96.0;
+                let bar_w = 560.0 * scale;
+                let bar_h = 62.0 * scale;
+                let mon_cx = ((self.active_monitor.bounds.left + self.active_monitor.bounds.right)
+                    / 2
+                    - self.virtual_rect.left) as f32;
+                let mon_bottom =
+                    (self.active_monitor.work_area.bottom - self.virtual_rect.top) as f32;
+                let bar_rect = D2D_RECT_F {
+                    left: mon_cx - bar_w * 0.5,
+                    top: mon_bottom - bar_h - 24.0 * scale,
+                    right: mon_cx + bar_w * 0.5,
+                    bottom: mon_bottom - 24.0 * scale,
+                };
+
+                if let Ok(bg) = rt.CreateSolidColorBrush(
+                    &to_d2d_color(tokens.surface_bg.with_alpha(0.92)),
+                    None,
+                ) {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: bar_rect,
+                            radiusX: 16.0 * scale,
+                            radiusY: 16.0 * scale,
+                        },
+                        &bg,
+                    );
                 }
-                OverlayMode::Window => {
-                    "Click a window to capture with shadow  ·  Space: Selection mode  ·  Esc: Cancel"
+                if let Ok(border) =
+                    rt.CreateSolidColorBrush(&to_d2d_color(tokens.surface_border), None)
+                {
+                    rt.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: bar_rect,
+                            radiusX: 16.0 * scale,
+                            radiusY: 16.0 * scale,
+                        },
+                        &border,
+                        1.0,
+                        None,
+                    );
                 }
-            };
-            let mon_cx = ((self.active_monitor.bounds.left + self.active_monitor.bounds.right) / 2
-                - self.virtual_rect.left) as f32;
-            let mon_bottom = (self.active_monitor.bounds.bottom - self.virtual_rect.top) as f32;
-            let hint_w = 460.0;
-            self.paint_pill_badge(rt, mon_cx - hint_w * 0.5, mon_bottom - 58.0, hint_w, 32.0, hint);
+
+                let items: [(ToolbarBtn, char, &str, bool, bool); 9] = [
+                    (ToolbarBtn::EntireScreen, '\u{E7F4}', "Screen", false, false),
+                    (
+                        ToolbarBtn::Window,
+                        '\u{E737}',
+                        "Window",
+                        self.mode == OverlayMode::Window,
+                        false,
+                    ),
+                    (
+                        ToolbarBtn::Selection,
+                        '\u{EF20}',
+                        "Area",
+                        self.mode == OverlayMode::Region,
+                        false,
+                    ),
+                    (ToolbarBtn::RecordScreen, '\u{E7C8}', "Rec All", false, true),
+                    (
+                        ToolbarBtn::RecordArea,
+                        '\u{EA3B}',
+                        "Rec Area",
+                        self.mode == OverlayMode::RecordRegion,
+                        true,
+                    ),
+                    (
+                        ToolbarBtn::ToggleCursor,
+                        '\u{E8B0}',
+                        "Cursor",
+                        self.config.include_cursor,
+                        false,
+                    ),
+                    (
+                        ToolbarBtn::ToggleShadow,
+                        '\u{E790}',
+                        "Shadow",
+                        self.config.window_shadow,
+                        false,
+                    ),
+                    (ToolbarBtn::OpenFolder, '\u{E8B7}', "Folder", false, false),
+                    (ToolbarBtn::Close, '\u{E8BB}', "Close", false, false),
+                ];
+
+                let pad = 10.0 * scale;
+                let gap = 4.0 * scale;
+                let btn_w = (bar_w - pad * 2.0 - gap * (items.len() as f32 - 1.0))
+                    / items.len() as f32;
+                let mut bx = bar_rect.left + pad;
+
+                for (btn, glyph, label, active, is_rec_btn) in items {
+                    let hovered = self.hovered_bar_btn == Some(btn);
+                    let lift = if hovered {
+                        self.bar_hover_anim * 2.2 * scale
+                    } else {
+                        0.0
+                    };
+                    let r = D2D_RECT_F {
+                        left: bx,
+                        top: bar_rect.top + 6.0 * scale - lift,
+                        right: bx + btn_w,
+                        bottom: bar_rect.bottom - 6.0 * scale - lift * 0.3,
+                    };
+                    let hit_r = D2D_RECT_F {
+                        left: bx,
+                        top: bar_rect.top + 4.0 * scale,
+                        right: bx + btn_w,
+                        bottom: bar_rect.bottom - 4.0 * scale,
+                    };
+                    let bg = if active {
+                        if is_rec_btn {
+                            tokens.danger.with_alpha(0.28)
+                        } else {
+                            tokens.accent.with_alpha(0.28)
+                        }
+                    } else if hovered {
+                        tokens.hover_fill
+                    } else {
+                        ColorRgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+                    };
+                    if bg.a > 0.01 {
+                        if let Ok(b) = rt.CreateSolidColorBrush(&to_d2d_color(bg), None) {
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: r,
+                                    radiusX: 8.0 * scale,
+                                    radiusY: 8.0 * scale,
+                                },
+                                &b,
+                            );
+                        }
+                    }
+                    let fg_col = if active && is_rec_btn {
+                        tokens.danger
+                    } else if active {
+                        tokens.accent
+                    } else if is_rec_btn && hovered {
+                        tokens.danger
+                    } else {
+                        tokens.text_primary
+                    };
+                    if let Ok(fb) = rt.CreateSolidColorBrush(&to_d2d_color(fg_col), None) {
+                        let icon_r = D2D_RECT_F {
+                            left: r.left,
+                            top: r.top + 2.0 * scale,
+                            right: r.right,
+                            bottom: r.top + 28.0 * scale,
+                        };
+                        draw_fluent_glyph(rt, &self.bar_icon_fmt, &fb, glyph, icon_r);
+                    }
+                    if let Ok(lb) =
+                        rt.CreateSolidColorBrush(&to_d2d_color(tokens.text_secondary), None)
+                    {
+                        let lbl_r = D2D_RECT_F {
+                            left: r.left,
+                            top: r.bottom - 18.0 * scale,
+                            right: r.right,
+                            bottom: r.bottom - 2.0 * scale,
+                        };
+                        let wide: Vec<u16> = label.encode_utf16().collect();
+                        rt.DrawText(
+                            &wide,
+                            &self.label_fmt,
+                            &lbl_r,
+                            &lb,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                    self.bar_hits.push((hit_r, btn));
+                    bx += btn_w + gap;
+                }
+            }
 
             if let Err(err) = rt.EndDraw(None, None) {
                 if err.code() == D2DERR_RECREATE_TARGET {
@@ -1075,14 +1453,13 @@ unsafe extern "system" fn overlay_wndproc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_SETCURSOR => {
-            let is_win = OVERLAY_STATE.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .map(|s| s.mode == OverlayMode::Window)
-                    .unwrap_or(false)
+            let use_hand = OVERLAY_STATE.with(|cell| {
+                cell.borrow().as_ref().map_or(false, |s| {
+                    s.hovered_bar_btn.is_some() || s.mode == OverlayMode::Window
+                })
             });
             unsafe {
-                let id = if is_win { IDC_HAND } else { IDC_CROSS };
+                let id = if use_hand { IDC_HAND } else { IDC_CROSS };
                 if let Ok(c) = LoadCursorW(None, id) {
                     SetCursor(c);
                     return LRESULT(1);
@@ -1105,13 +1482,58 @@ unsafe extern "system" fn overlay_wndproc(
             }
             LRESULT(0)
         }
+        WM_TIMER => {
+            if wparam.0 == OVERLAY_ANIM_TIMER_ID {
+                let keep = OVERLAY_STATE.with(|cell| {
+                    let mut b = cell.borrow_mut();
+                    let Some(s) = b.as_mut() else {
+                        return false;
+                    };
+                    let target = if s.hovered_bar_btn.is_some() { 1.0 } else { 0.0 };
+                    s.bar_hover_anim += (target - s.bar_hover_anim) * 0.34;
+                    if (target - s.bar_hover_anim).abs() < 0.02 {
+                        s.bar_hover_anim = target;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !keep {
+                    unsafe {
+                        let _ = KillTimer(hwnd, OVERLAY_ANIM_TIMER_ID);
+                    }
+                }
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             OVERLAY_STATE.with(|cell| {
                 if let Some(s) = cell.borrow_mut().as_mut() {
                     s.cur_px = (x, y);
-                    if s.mode == OverlayMode::Window {
+                    if !s.dragging {
+                        let fx = x as f32;
+                        let fy = y as f32;
+                        let hit = s
+                            .bar_hits
+                            .iter()
+                            .find(|(r, _)| {
+                                fx >= r.left && fx <= r.right && fy >= r.top && fy <= r.bottom
+                            })
+                            .map(|(_, b)| *b);
+                        if hit != s.hovered_bar_btn {
+                            s.hovered_bar_btn = hit;
+                            s.bar_hover_anim = 0.0;
+                            unsafe {
+                                let _ = SetTimer(hwnd, OVERLAY_ANIM_TIMER_ID, 16, None);
+                            }
+                        }
+                    }
+                    if s.mode == OverlayMode::Window && s.hovered_bar_btn.is_none() {
                         s.update_hovered_window(x, y);
                     }
                 }
@@ -1124,11 +1546,92 @@ unsafe extern "system" fn overlay_wndproc(
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let capture_window_result = OVERLAY_STATE.with(|cell| {
+
+            enum OverlayClick {
+                StartDrag,
+                Repaint,
+                Close,
+                CaptureDone(CapturedImage, ScreenshotConfig, MonitorInfo, FluentTokens, BackdropMode),
+                RecordFull(ScreenshotConfig, MonitorInfo, FluentTokens, BackdropMode),
+                OpenFolder(PathBuf),
+            }
+
+            let outcome = OVERLAY_STATE.with(|cell| {
                 let mut borrow = cell.borrow_mut();
                 let Some(s) = borrow.as_mut() else {
-                    return None;
+                    return OverlayClick::Close;
                 };
+                let fx = x as f32;
+                let fy = y as f32;
+
+                // 1. Check bottom mode-switcher bar first so user can switch modes anytime!
+                if let Some((_, btn)) = s
+                    .bar_hits
+                    .iter()
+                    .find(|(r, _)| fx >= r.left && fx <= r.right && fy >= r.top && fy <= r.bottom)
+                {
+                    match *btn {
+                        ToolbarBtn::Close => return OverlayClick::Close,
+                        ToolbarBtn::OpenFolder => {
+                            return OverlayClick::OpenFolder(resolve_save_dir(&s.config.save_dir));
+                        }
+                        ToolbarBtn::Window => {
+                            s.mode = OverlayMode::Window;
+                            s.dragging = false;
+                            return OverlayClick::Repaint;
+                        }
+                        ToolbarBtn::Selection => {
+                            s.mode = OverlayMode::Region;
+                            s.dragging = false;
+                            return OverlayClick::Repaint;
+                        }
+                        ToolbarBtn::RecordArea => {
+                            s.mode = OverlayMode::RecordRegion;
+                            s.dragging = false;
+                            return OverlayClick::Repaint;
+                        }
+                        ToolbarBtn::ToggleCursor => {
+                            s.config.include_cursor = !s.config.include_cursor;
+                            return OverlayClick::Repaint;
+                        }
+                        ToolbarBtn::ToggleShadow => {
+                            s.config.window_shadow = !s.config.window_shadow;
+                            return OverlayClick::Repaint;
+                        }
+                        ToolbarBtn::EntireScreen => {
+                            let b = s.active_monitor.bounds;
+                            let lx = (b.left - s.virtual_rect.left).max(0) as u32;
+                            let ty = (b.top - s.virtual_rect.top).max(0) as u32;
+                            if let Some(img) = crop_captured_image(
+                                &s.snapshot,
+                                lx,
+                                ty,
+                                b.width().max(1) as u32,
+                                b.height().max(1) as u32,
+                            ) {
+                                return OverlayClick::CaptureDone(
+                                    img,
+                                    s.config.clone(),
+                                    s.active_monitor.clone(),
+                                    s.tokens,
+                                    s.backdrop,
+                                );
+                            }
+                            return OverlayClick::Close;
+                        }
+                        ToolbarBtn::RecordScreen => {
+                            return OverlayClick::RecordFull(
+                                s.config.clone(),
+                                s.active_monitor.clone(),
+                                s.tokens,
+                                s.backdrop,
+                            );
+                        }
+                        _ => return OverlayClick::Repaint,
+                    }
+                }
+
+                // 2. Otherwise handle canvas click based on active mode
                 if s.mode == OverlayMode::Window {
                     s.update_hovered_window(x, y);
                     if let Some(idx) = s.hovered_window_idx {
@@ -1147,77 +1650,123 @@ unsafe extern "system" fn overlay_wndproc(
                                 } else {
                                     cropped
                                 };
-                                return Some((
+                                return OverlayClick::CaptureDone(
                                     final_img,
                                     s.config.clone(),
                                     s.active_monitor.clone(),
                                     s.tokens,
                                     s.backdrop,
-                                ));
+                                );
                             }
                         }
                     }
-                    return None;
+                    return OverlayClick::Repaint;
                 }
+
                 s.dragging = true;
                 s.start_px = (x, y);
                 s.cur_px = (x, y);
-                None
+                OverlayClick::StartDrag
             });
 
-            if let Some((img, cfg, mon, tokens, backdrop)) = capture_window_result {
-                close_overlay();
-                finalize_capture(img, &cfg, &mon, tokens, backdrop);
-            } else {
-                unsafe {
+            match outcome {
+                OverlayClick::Close => close_overlay(),
+                OverlayClick::OpenFolder(dir) => {
+                    close_overlay();
+                    open_folder_in_explorer(&dir);
+                }
+                OverlayClick::CaptureDone(img, cfg, mon, tokens, backdrop) => {
+                    close_overlay();
+                    finalize_capture(img, &cfg, &mon, tokens, backdrop);
+                }
+                OverlayClick::RecordFull(cfg, mon, tokens, backdrop) => {
+                    let b = mon.bounds;
+                    start_screen_recording(
+                        b.left,
+                        b.top,
+                        b.width(),
+                        b.height(),
+                        &cfg,
+                        &mon,
+                        tokens,
+                        backdrop,
+                    );
+                }
+                OverlayClick::StartDrag => unsafe {
                     let _ = SetCapture(hwnd);
                     let _ = InvalidateRect(hwnd, None, false);
-                }
+                },
+                OverlayClick::Repaint => unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                },
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let captured = OVERLAY_STATE.with(|cell| {
+            enum DragFinish {
+                None,
+                Image(CapturedImage, ScreenshotConfig, MonitorInfo, FluentTokens, BackdropMode),
+                Record(i32, i32, i32, i32, ScreenshotConfig, MonitorInfo, FluentTokens, BackdropMode),
+            }
+            let res = OVERLAY_STATE.with(|cell| {
                 let mut borrow = cell.borrow_mut();
                 let Some(s) = borrow.as_mut() else {
-                    return None;
+                    return DragFinish::None;
                 };
                 if !s.dragging {
-                    return None;
+                    return DragFinish::None;
                 }
                 s.dragging = false;
                 s.cur_px = (x, y);
-                let lx = s.start_px.0.min(x).max(0) as u32;
-                let ty = s.start_px.1.min(y).max(0) as u32;
-                let rx = s.start_px.0.max(x).min(s.snapshot.width as i32) as u32;
-                let by = s.start_px.1.max(y).min(s.snapshot.height as i32) as u32;
-                let w = rx.saturating_sub(lx);
-                let h = by.saturating_sub(ty);
-                if w < 4 || h < 4 {
-                    return None;
+                let lx = s.start_px.0.min(x).max(0);
+                let ty = s.start_px.1.min(y).max(0);
+                let rx = s.start_px.0.max(x).min(s.snapshot.width as i32);
+                let by = s.start_px.1.max(y).min(s.snapshot.height as i32);
+                let w = (rx - lx).max(0);
+                let h = (by - ty).max(0);
+                if w < 16 || h < 16 {
+                    return DragFinish::None;
                 }
-                crop_captured_image(&s.snapshot, lx, ty, w, h).map(|img| {
-                    (
+                if s.mode == OverlayMode::RecordRegion {
+                    return DragFinish::Record(
+                        s.virtual_rect.left + lx,
+                        s.virtual_rect.top + ty,
+                        w,
+                        h,
+                        s.config.clone(),
+                        s.active_monitor.clone(),
+                        s.tokens,
+                        s.backdrop,
+                    );
+                }
+                if let Some(img) = crop_captured_image(&s.snapshot, lx as u32, ty as u32, w as u32, h as u32) {
+                    DragFinish::Image(
                         img,
                         s.config.clone(),
                         s.active_monitor.clone(),
                         s.tokens,
                         s.backdrop,
                     )
-                })
+                } else {
+                    DragFinish::None
+                }
             });
             unsafe {
                 let _ = ReleaseCapture();
             }
-            if let Some((img, cfg, mon, tokens, backdrop)) = captured {
-                close_overlay();
-                finalize_capture(img, &cfg, &mon, tokens, backdrop);
-            } else {
-                unsafe {
-                    let _ = InvalidateRect(hwnd, None, false);
+            match res {
+                DragFinish::Image(img, cfg, mon, tokens, backdrop) => {
+                    close_overlay();
+                    finalize_capture(img, &cfg, &mon, tokens, backdrop);
                 }
+                DragFinish::Record(l, t, w, h, cfg, mon, tokens, backdrop) => {
+                    start_screen_recording(l, t, w, h, &cfg, &mon, tokens, backdrop);
+                }
+                DragFinish::None => unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                },
             }
             LRESULT(0)
         }
@@ -1238,6 +1787,7 @@ unsafe extern "system" fn overlay_wndproc(
                         s.mode = match s.mode {
                             OverlayMode::Region => OverlayMode::Window,
                             OverlayMode::Window => OverlayMode::Region,
+                            OverlayMode::RecordRegion => OverlayMode::Region,
                         };
                         if s.mode == OverlayMode::Window {
                             let (cx, cy) = s.cur_px;
@@ -1257,7 +1807,7 @@ unsafe extern "system" fn overlay_wndproc(
 }
 
 // ---------------------------------------------------------------------------
-// 2. Floating Interactive Capture Toolbar (Ctrl+Shift+5)
+// 2. Floating Interactive Capture & Recording Toolbar (Ctrl+Shift+5)
 // ---------------------------------------------------------------------------
 
 impl ToolbarState {
@@ -1288,7 +1838,10 @@ impl ToolbarState {
             paint_glass_frame(rt, w, h, RADIUS_WINDOW, tokens);
 
             if self.countdown_remaining > 0 {
-                let msg = format!("Capturing in {}s…  (Esc to cancel)", self.countdown_remaining);
+                let msg = format!(
+                    "Starting in {}s…  (Esc to cancel)",
+                    self.countdown_remaining
+                );
                 if let Ok(fg) = rt.CreateSolidColorBrush(&to_d2d_color(tokens.text_primary), None) {
                     let wide: Vec<u16> = msg.encode_utf16().collect();
                     rt.DrawText(
@@ -1311,42 +1864,48 @@ impl ToolbarState {
                 _ => "10s",
             };
 
-            let items: [(ToolbarBtn, char, &str, bool); 9] = [
-                (ToolbarBtn::EntireScreen, '\u{E7F4}', "Screen", false),
-                (ToolbarBtn::Window, '\u{E737}', "Window", false),
-                (ToolbarBtn::Selection, '\u{EF20}', "Area", false),
-                (ToolbarBtn::TimerCycle, '\u{E916}', timer_label, self.delay_secs > 0),
-                (ToolbarBtn::ToggleCursor, '\u{E8B0}', "Cursor", self.config.include_cursor),
-                (ToolbarBtn::ToggleShadow, '\u{E790}', "Shadow", self.config.window_shadow),
-                (ToolbarBtn::ToggleClipboard, '\u{E8C8}', "Clip", self.config.copy_to_clipboard),
-                (ToolbarBtn::OpenFolder, '\u{E8B7}', "Folder", false),
-                (ToolbarBtn::Close, '\u{E8BB}', "Close", false),
+            let items: [(ToolbarBtn, char, &str, bool, bool); 11] = [
+                (ToolbarBtn::EntireScreen, '\u{E7F4}', "Screen", false, false),
+                (ToolbarBtn::Window, '\u{E737}', "Window", false, false),
+                (ToolbarBtn::Selection, '\u{EF20}', "Area", false, false),
+                (ToolbarBtn::RecordScreen, '\u{E7C8}', "Rec All", false, true),
+                (ToolbarBtn::RecordArea, '\u{EA3B}', "Rec Area", false, true),
+                (ToolbarBtn::TimerCycle, '\u{E916}', timer_label, self.delay_secs > 0, false),
+                (ToolbarBtn::ToggleCursor, '\u{E8B0}', "Cursor", self.config.include_cursor, false),
+                (ToolbarBtn::ToggleShadow, '\u{E790}', "Shadow", self.config.window_shadow, false),
+                (ToolbarBtn::ToggleClipboard, '\u{E8C8}', "Clip", self.config.copy_to_clipboard, false),
+                (ToolbarBtn::OpenFolder, '\u{E8B7}', "Folder", false, false),
+                (ToolbarBtn::Close, '\u{E8BB}', "Close", false, false),
             ];
 
             let pad = 10.0;
-            let gap = 4.0;
+            let gap = 3.0;
             let btn_w = (w - pad * 2.0 - gap * (items.len() as f32 - 1.0)) / items.len() as f32;
             let mut x = pad;
 
-            for (btn, glyph, label, active) in items {
+            for (btn, glyph, label, active, is_rec) in items {
+                let hovered = self.hovered_btn == Some(btn);
+                let lift = if hovered { self.hover_anim * 2.0 } else { 0.0 };
                 let r = D2D_RECT_F {
                     left: x,
-                    top: 7.0,
+                    top: 7.0 - lift,
                     right: x + btn_w,
-                    bottom: h - 7.0,
+                    bottom: h - 7.0 - lift * 0.3,
                 };
-                let hovered = self.hovered_btn == Some(btn);
+                let hit_r = D2D_RECT_F {
+                    left: x,
+                    top: 5.0,
+                    right: x + btn_w,
+                    bottom: h - 5.0,
+                };
                 let bg = if active {
-                    tokens.accent.with_alpha(0.24)
+                    tokens.accent.with_alpha(0.26)
+                } else if hovered && is_rec {
+                    tokens.danger_soft
                 } else if hovered {
                     tokens.hover_fill
                 } else {
-                    ColorRgba {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 0.0,
-                    }
+                    ColorRgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
                 };
                 if bg.a > 0.01 {
                     if let Ok(b) = rt.CreateSolidColorBrush(&to_d2d_color(bg), None) {
@@ -1360,7 +1919,9 @@ impl ToolbarState {
                         );
                     }
                 }
-                let fg_col = if active {
+                let fg_col = if is_rec && hovered {
+                    tokens.danger
+                } else if active {
                     tokens.accent
                 } else {
                     tokens.text_primary
@@ -1370,7 +1931,7 @@ impl ToolbarState {
                         left: r.left,
                         top: r.top + 3.0,
                         right: r.right,
-                        bottom: r.top + 27.0,
+                        bottom: r.top + 28.0,
                     };
                     draw_fluent_glyph(rt, &self.icon_fmt, &fb, glyph, icon_r);
                 }
@@ -1392,7 +1953,7 @@ impl ToolbarState {
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
                 }
-                self.hits.push((r, btn));
+                self.hits.push((hit_r, btn));
                 x += btn_w + gap;
             }
 
@@ -1435,6 +1996,29 @@ fn execute_toolbar_action(action: DelayedAction) {
         }
         DelayedAction::Window => {
             start_capture_overlay(d2d, OverlayMode::Window, cfg, monitor, tokens, backdrop);
+        }
+        DelayedAction::RecordScreen => {
+            let b = monitor.bounds;
+            start_screen_recording(
+                b.left,
+                b.top,
+                b.width(),
+                b.height(),
+                &cfg,
+                &monitor,
+                tokens,
+                backdrop,
+            );
+        }
+        DelayedAction::RecordRegion => {
+            start_capture_overlay(
+                d2d,
+                OverlayMode::RecordRegion,
+                cfg,
+                monitor,
+                tokens,
+                backdrop,
+            );
         }
     }
 }
@@ -1491,6 +2075,10 @@ unsafe extern "system" fn toolbar_wndproc(
                     .map(|(_, b)| *b);
                 if hit != s.hovered_btn {
                     s.hovered_btn = hit;
+                    s.hover_anim = 0.0;
+                    unsafe {
+                        let _ = SetTimer(hwnd, TOOLBAR_ANIM_TIMER_ID, 16, None);
+                    }
                     return true;
                 }
                 false
@@ -1575,10 +2163,16 @@ unsafe extern "system" fn toolbar_wndproc(
                             let _ = InvalidateRect(hwnd, None, false);
                         }
                     }
-                    ToolbarBtn::EntireScreen | ToolbarBtn::Window | ToolbarBtn::Selection => {
+                    ToolbarBtn::EntireScreen
+                    | ToolbarBtn::Window
+                    | ToolbarBtn::Selection
+                    | ToolbarBtn::RecordScreen
+                    | ToolbarBtn::RecordArea => {
                         let act = match btn {
                             ToolbarBtn::EntireScreen => DelayedAction::FullScreen,
                             ToolbarBtn::Window => DelayedAction::Window,
+                            ToolbarBtn::RecordScreen => DelayedAction::RecordScreen,
+                            ToolbarBtn::RecordArea => DelayedAction::RecordRegion,
                             _ => DelayedAction::Region,
                         };
                         let delay = TOOLBAR_STATE.with(|cell| {
@@ -1608,7 +2202,30 @@ unsafe extern "system" fn toolbar_wndproc(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TOOLBAR_DELAY_TIMER_ID {
+            if wparam.0 == TOOLBAR_ANIM_TIMER_ID {
+                let keep = TOOLBAR_STATE.with(|cell| {
+                    let mut b = cell.borrow_mut();
+                    let Some(s) = b.as_mut() else {
+                        return false;
+                    };
+                    let target = if s.hovered_btn.is_some() { 1.0 } else { 0.0 };
+                    s.hover_anim += (target - s.hover_anim) * 0.34;
+                    if (target - s.hover_anim).abs() < 0.02 {
+                        s.hover_anim = target;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !keep {
+                    unsafe {
+                        let _ = KillTimer(hwnd, TOOLBAR_ANIM_TIMER_ID);
+                    }
+                }
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            } else if wparam.0 == TOOLBAR_DELAY_TIMER_ID {
                 let ready = TOOLBAR_STATE.with(|cell| {
                     let mut b = cell.borrow_mut();
                     let Some(s) = b.as_mut() else {
@@ -1648,7 +2265,7 @@ unsafe extern "system" fn toolbar_wndproc(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Floating Bottom-Right Preview Thumbnail (macOS-style)
+// 3. Floating Bottom-Right Preview Thumbnail (with Delete Confirmation)
 // ---------------------------------------------------------------------------
 
 impl ThumbState {
@@ -1704,9 +2321,8 @@ impl ThumbState {
 
             paint_glass_frame(rt, w, h, RADIUS_WINDOW, tokens);
 
-            // Preview image area
             let img_pad = 8.0;
-            let footer_h = 30.0;
+            let footer_h = 32.0;
             let box_w = w - img_pad * 2.0;
             let box_h = h - img_pad * 2.0 - footer_h;
 
@@ -1729,73 +2345,179 @@ impl ThumbState {
                 );
             }
 
-            // Bottom action bar: quick icons + info
             let bar_top = h - footer_h - 4.0;
-            let actions = [
-                (ThumbAction::Markup, '\u{E70F}'), // Edit/Markup
-                (ThumbAction::Copy, '\u{E8C8}'),   // Copy
-                (ThumbAction::Reveal, '\u{E8B7}'), // Show in Folder
-                (ThumbAction::Delete, '\u{E74D}'), // Delete
-            ];
-            let mut rx = w - 10.0;
-            for (act, glyph) in actions.into_iter().rev() {
-                let r = D2D_RECT_F {
-                    left: rx - 28.0,
+            if self.confirm_delete {
+                // Two-step inline delete confirmation
+                let del_r = D2D_RECT_F {
+                    left: w - 68.0,
                     top: bar_top,
-                    right: rx,
+                    right: w - 10.0,
                     bottom: bar_top + 26.0,
                 };
-                let hovered = self.hovered_action == Some(act);
-                if hovered {
-                    let bg = if act == ThumbAction::Delete {
-                        tokens.danger_soft
-                    } else {
-                        tokens.hover_fill
-                    };
-                    if let Ok(b) = rt.CreateSolidColorBrush(&to_d2d_color(bg), None) {
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: r,
-                                radiusX: 6.0,
-                                radiusY: 6.0,
-                            },
-                            &b,
-                        );
-                    }
-                }
-                if let Ok(fb) = rt.CreateSolidColorBrush(&to_d2d_color(tokens.text_primary), None) {
-                    draw_fluent_glyph(rt, &self.icon_fmt, &fb, glyph, r);
-                }
-                self.action_hits.push((r, act));
-                rx -= 30.0;
-            }
-
-            // Left footer caption
-            let caption = if let Some(img) = &self.image {
-                if self.copied_flash {
-                    format!("Copied · {}×{}", img.width, img.height)
+                let del_bg = if self.hovered_action == Some(ThumbAction::ConfirmDeleteYes) {
+                    tokens.danger
                 } else {
-                    format!("{}×{}", img.width, img.height)
+                    tokens.danger.with_alpha(0.84)
+                };
+                if let Ok(b) = rt.CreateSolidColorBrush(&to_d2d_color(del_bg), None) {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: del_r,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        },
+                        &b,
+                    );
+                }
+                if let Ok(fg) = rt.CreateSolidColorBrush(
+                    &to_d2d_color(ColorRgba::from_rgba_u8(255, 255, 255, 255)),
+                    None,
+                ) {
+                    let wide: Vec<u16> = "Delete".encode_utf16().collect();
+                    rt.DrawText(
+                        &wide,
+                        &self.label_fmt,
+                        &del_r,
+                        &fg,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+                self.action_hits.push((del_r, ThumbAction::ConfirmDeleteYes));
+
+                let can_r = D2D_RECT_F {
+                    left: w - 130.0,
+                    top: bar_top,
+                    right: w - 74.0,
+                    bottom: bar_top + 26.0,
+                };
+                let can_bg = if self.hovered_action == Some(ThumbAction::ConfirmDeleteCancel) {
+                    tokens.hover_fill
+                } else {
+                    tokens.card_bg
+                };
+                if let Ok(b) = rt.CreateSolidColorBrush(&to_d2d_color(can_bg), None) {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: can_r,
+                            radiusX: 6.0,
+                            radiusY: 6.0,
+                        },
+                        &b,
+                    );
+                }
+                if let Ok(fg) = rt.CreateSolidColorBrush(&to_d2d_color(tokens.text_primary), None) {
+                    let wide: Vec<u16> = "Cancel".encode_utf16().collect();
+                    rt.DrawText(
+                        &wide,
+                        &self.label_fmt,
+                        &can_r,
+                        &fg,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+                self.action_hits
+                    .push((can_r, ThumbAction::ConfirmDeleteCancel));
+
+                let prompt_r = D2D_RECT_F {
+                    left: 10.0,
+                    top: bar_top,
+                    right: w - 134.0,
+                    bottom: bar_top + 26.0,
+                };
+                if let Ok(pb) = rt.CreateSolidColorBrush(&to_d2d_color(tokens.danger), None) {
+                    let wide: Vec<u16> = "Delete?".encode_utf16().collect();
+                    rt.DrawText(
+                        &wide,
+                        &self.label_fmt,
+                        &prompt_r,
+                        &pb,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
                 }
             } else {
-                "Screenshot".to_string()
-            };
-            let cap_rect = D2D_RECT_F {
-                left: 10.0,
-                top: bar_top,
-                right: (rx - 4.0).max(40.0),
-                bottom: bar_top + 26.0,
-            };
-            if let Ok(tb) = rt.CreateSolidColorBrush(&to_d2d_color(tokens.text_secondary), None) {
-                let wide: Vec<u16> = caption.encode_utf16().collect();
-                rt.DrawText(
-                    &wide,
-                    &self.label_fmt,
-                    &cap_rect,
-                    &tb,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
+                let actions = [
+                    (ThumbAction::Markup, '\u{E70F}'),
+                    (ThumbAction::Copy, '\u{E8C8}'),
+                    (ThumbAction::Reveal, '\u{E8B7}'),
+                    (ThumbAction::Delete, '\u{E74D}'),
+                ];
+                let mut rx = w - 10.0;
+                for (act, glyph) in actions.into_iter().rev() {
+                    let hovered = self.hovered_action == Some(act);
+                    let lift = if hovered { self.hover_anim * 1.6 } else { 0.0 };
+                    let r = D2D_RECT_F {
+                        left: rx - 28.0,
+                        top: bar_top - lift,
+                        right: rx,
+                        bottom: bar_top + 26.0 - lift * 0.2,
+                    };
+                    let hit_r = D2D_RECT_F {
+                        left: rx - 28.0,
+                        top: bar_top,
+                        right: rx,
+                        bottom: bar_top + 26.0,
+                    };
+                    if hovered {
+                        let bg = if act == ThumbAction::Delete {
+                            tokens.danger_soft
+                        } else {
+                            tokens.hover_fill
+                        };
+                        if let Ok(b) = rt.CreateSolidColorBrush(&to_d2d_color(bg), None) {
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: r,
+                                    radiusX: 6.0,
+                                    radiusY: 6.0,
+                                },
+                                &b,
+                            );
+                        }
+                    }
+                    let fg_col = if hovered && act == ThumbAction::Delete {
+                        tokens.danger
+                    } else if hovered {
+                        tokens.accent
+                    } else {
+                        tokens.text_primary
+                    };
+                    if let Ok(fb) = rt.CreateSolidColorBrush(&to_d2d_color(fg_col), None) {
+                        draw_fluent_glyph(rt, &self.icon_fmt, &fb, glyph, r);
+                    }
+                    self.action_hits.push((hit_r, act));
+                    rx -= 30.0;
+                }
+
+                let caption = if let Some(img) = &self.image {
+                    if self.copied_flash {
+                        format!("Copied · {}×{}", img.width, img.height)
+                    } else {
+                        format!("{}×{}", img.width, img.height)
+                    }
+                } else {
+                    "Screenshot".to_string()
+                };
+                let cap_rect = D2D_RECT_F {
+                    left: 10.0,
+                    top: bar_top,
+                    right: (rx - 4.0).max(40.0),
+                    bottom: bar_top + 26.0,
+                };
+                if let Ok(tb) = rt.CreateSolidColorBrush(&to_d2d_color(tokens.text_secondary), None)
+                {
+                    let wide: Vec<u16> = caption.encode_utf16().collect();
+                    rt.DrawText(
+                        &wide,
+                        &self.label_fmt,
+                        &cap_rect,
+                        &tb,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
             }
 
             if let Err(err) = rt.EndDraw(None, None) {
@@ -1851,7 +2573,7 @@ unsafe extern "system" fn thumb_wndproc(
                 let need_track = !s.tracking_mouse;
                 s.tracking_mouse = true;
                 s.hovered = true;
-                s.shown_at = Instant::now(); // Pause auto-dismiss while hovering
+                s.shown_at = Instant::now();
                 let x = px_to_dip(x_px, s.dpi);
                 let y = px_to_dip(y_px, s.dpi);
                 let hit = s
@@ -1860,7 +2582,13 @@ unsafe extern "system" fn thumb_wndproc(
                     .find(|(r, _)| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)
                     .map(|(_, a)| *a);
                 let changed = hit != s.hovered_action;
-                s.hovered_action = hit;
+                if changed {
+                    s.hovered_action = hit;
+                    s.hover_anim = 0.0;
+                    unsafe {
+                        let _ = SetTimer(hwnd, THUMB_ANIM_TIMER_ID, 16, None);
+                    }
+                }
                 (need_track, changed)
             });
             if need_track {
@@ -1903,12 +2631,13 @@ unsafe extern "system" fn thumb_wndproc(
                     D2dContext,
                     CapturedImage,
                     Option<PathBuf>,
+                    PathBuf,
                     ScreenshotFormat,
                     MonitorInfo,
                     FluentTokens,
                     BackdropMode,
                 ),
-                Copied,
+                Repaint,
                 Revealed,
                 Deleted,
                 None,
@@ -1932,26 +2661,43 @@ unsafe extern "system" fn thumb_wndproc(
                             copy_image_to_clipboard(img);
                             s.copied_flash = true;
                         }
-                        ThumbClick::Copied
+                        ThumbClick::Repaint
                     }
                     Some(ThumbAction::Reveal) => {
                         if let Some(p) = &s.saved_path {
                             reveal_in_explorer(p);
+                        } else {
+                            open_folder_in_explorer(&s.save_dir);
                         }
                         ThumbClick::Revealed
                     }
                     Some(ThumbAction::Delete) => {
+                        s.confirm_delete = true;
+                        s.shown_at = Instant::now();
+                        ThumbClick::Repaint
+                    }
+                    Some(ThumbAction::ConfirmDeleteCancel) => {
+                        s.confirm_delete = false;
+                        s.shown_at = Instant::now();
+                        ThumbClick::Repaint
+                    }
+                    Some(ThumbAction::ConfirmDeleteYes) => {
                         if let Some(p) = s.saved_path.take() {
                             let _ = fs::remove_file(p);
                         }
+                        s.confirm_delete = false;
                         ThumbClick::Deleted
                     }
                     Some(ThumbAction::Markup) | None => {
+                        if s.confirm_delete {
+                            return ThumbClick::None;
+                        }
                         if let Some(img) = s.image.clone() {
                             ThumbClick::OpenMarkup(
                                 s.d2d.clone(),
                                 img,
                                 s.saved_path.clone(),
+                                s.save_dir.clone(),
                                 s.format,
                                 s.monitor.clone(),
                                 s.tokens,
@@ -1965,11 +2711,11 @@ unsafe extern "system" fn thumb_wndproc(
             });
 
             match click {
-                ThumbClick::OpenMarkup(d2d, img, path, fmt, mon, tokens, backdrop) => {
+                ThumbClick::OpenMarkup(d2d, img, path, dir, fmt, mon, tokens, backdrop) => {
                     hide_thumbnail();
-                    markup::open_markup_editor(d2d, img, path, fmt, &mon, tokens, backdrop);
+                    markup::open_markup_editor(d2d, img, path, dir, fmt, &mon, tokens, backdrop);
                 }
-                ThumbClick::Copied => unsafe {
+                ThumbClick::Repaint => unsafe {
                     let _ = InvalidateRect(hwnd, None, false);
                 },
                 ThumbClick::Revealed | ThumbClick::Deleted => hide_thumbnail(),
@@ -1983,16 +2729,329 @@ unsafe extern "system" fn thumb_wndproc(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == THUMB_TIMER_ID {
+            if wparam.0 == THUMB_ANIM_TIMER_ID {
+                let keep = THUMB_STATE.with(|cell| {
+                    let mut b = cell.borrow_mut();
+                    let Some(s) = b.as_mut() else {
+                        return false;
+                    };
+                    let target = if s.hovered_action.is_some() { 1.0 } else { 0.0 };
+                    s.hover_anim += (target - s.hover_anim) * 0.34;
+                    if (target - s.hover_anim).abs() < 0.02 {
+                        s.hover_anim = target;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !keep {
+                    unsafe {
+                        let _ = KillTimer(hwnd, THUMB_ANIM_TIMER_ID);
+                    }
+                }
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            } else if wparam.0 == THUMB_TIMER_ID {
                 let expired = THUMB_STATE.with(|cell| {
                     cell.borrow().as_ref().map_or(false, |s| {
                         s.visible
                             && !s.hovered
+                            && !s.confirm_delete
                             && s.shown_at.elapsed().as_millis() as u32 >= s.timeout_ms
                     })
                 });
                 if expired {
                     hide_thumbnail();
+                }
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Floating Live Screen Recording Pill
+// ---------------------------------------------------------------------------
+
+impl RecordingPillState {
+    fn paint(&mut self) {
+        self.hits.clear();
+        let Some(rt) = self.target.as_ref() else {
+            return;
+        };
+        let w = REC_PILL_W_DIP;
+        let h = REC_PILL_H_DIP;
+        let tokens = self.tokens;
+
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&to_d2d_color(ColorRgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            })));
+            paint_glass_frame(rt, w, h, RADIUS_WINDOW, tokens);
+
+            if let Some(rec) = &self.recorder {
+                let secs = rec.elapsed_secs();
+                let mins = secs / 60;
+                let rem = secs % 60;
+                let pulse = 0.55 + 0.45 * (self.pulse_phase).sin().abs();
+
+                // Pulsing red recording dot
+                let dot_col = tokens.danger.with_alpha(pulse);
+                if let Ok(db) = rt.CreateSolidColorBrush(&to_d2d_color(dot_col), None) {
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: 22.0, y: h * 0.5 },
+                            radiusX: 5.5,
+                            radiusY: 5.5,
+                        },
+                        &db,
+                    );
+                }
+
+                let timer_txt = format!("REC  {:02}:{:02}", mins, rem);
+                let txt_r = D2D_RECT_F {
+                    left: 34.0,
+                    top: 0.0,
+                    right: w - 84.0,
+                    bottom: h,
+                };
+                if let Ok(tb) = rt.CreateSolidColorBrush(&to_d2d_color(tokens.text_primary), None) {
+                    let wide: Vec<u16> = timer_txt.encode_utf16().collect();
+                    rt.DrawText(
+                        &wide,
+                        &self.label_fmt,
+                        &txt_r,
+                        &tb,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+
+                // Stop button
+                let stop_r = D2D_RECT_F {
+                    left: w - 76.0,
+                    top: 8.0,
+                    right: w - 10.0,
+                    bottom: h - 8.0,
+                };
+                let stop_bg = if self.hovered_hit == Some(RecPillHit::Stop) {
+                    tokens.danger
+                } else {
+                    tokens.danger.with_alpha(0.84)
+                };
+                if let Ok(sb) = rt.CreateSolidColorBrush(&to_d2d_color(stop_bg), None) {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: stop_r,
+                            radiusX: RADIUS_CONTROL,
+                            radiusY: RADIUS_CONTROL,
+                        },
+                        &sb,
+                    );
+                }
+                if let Ok(fg) = rt.CreateSolidColorBrush(
+                    &to_d2d_color(ColorRgba::from_rgba_u8(255, 255, 255, 255)),
+                    None,
+                ) {
+                    let wide: Vec<u16> = "Stop".encode_utf16().collect();
+                    rt.DrawText(
+                        &wide,
+                        &self.label_fmt,
+                        &stop_r,
+                        &fg,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+                self.hits.push((stop_r, RecPillHit::Stop));
+            } else {
+                // Finished state: "Saved MP4" + Play + Folder + Close
+                let lbl_r = D2D_RECT_F {
+                    left: 10.0,
+                    top: 0.0,
+                    right: w - 110.0,
+                    bottom: h,
+                };
+                if let Ok(tb) = rt.CreateSolidColorBrush(&to_d2d_color(tokens.accent), None) {
+                    let wide: Vec<u16> = "Recording Saved".encode_utf16().collect();
+                    rt.DrawText(
+                        &wide,
+                        &self.label_fmt,
+                        &lbl_r,
+                        &tb,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+                let btns = [
+                    (RecPillHit::Play, '\u{E768}'),
+                    (RecPillHit::OpenFolder, '\u{E8B7}'),
+                    (RecPillHit::Close, '\u{E8BB}'),
+                ];
+                let mut bx = w - 104.0;
+                for (hit, glyph) in btns {
+                    let r = D2D_RECT_F {
+                        left: bx,
+                        top: 8.0,
+                        right: bx + 28.0,
+                        bottom: h - 8.0,
+                    };
+                    if self.hovered_hit == Some(hit) {
+                        if let Ok(hb) =
+                            rt.CreateSolidColorBrush(&to_d2d_color(tokens.hover_fill), None)
+                        {
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: r,
+                                    radiusX: 6.0,
+                                    radiusY: 6.0,
+                                },
+                                &hb,
+                            );
+                        }
+                    }
+                    if let Ok(fb) =
+                        rt.CreateSolidColorBrush(&to_d2d_color(tokens.text_primary), None)
+                    {
+                        draw_fluent_glyph(rt, &self.icon_fmt, &fb, glyph, r);
+                    }
+                    self.hits.push((r, hit));
+                    bx += 32.0;
+                }
+            }
+
+            if let Err(err) = rt.EndDraw(None, None) {
+                if err.code() == D2DERR_RECREATE_TARGET {
+                    self.target = None;
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn rec_pill_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_SETCURSOR => {
+            unsafe {
+                if let Ok(c) = LoadCursorW(None, IDC_HAND) {
+                    SetCursor(c);
+                    return LRESULT(1);
+                }
+            }
+            LRESULT(1)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            unsafe {
+                let _ = BeginPaint(hwnd, &mut ps);
+            }
+            REC_STATE.with(|cell| {
+                if let Some(s) = cell.borrow_mut().as_mut() {
+                    s.paint();
+                }
+            });
+            unsafe {
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x_px = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let repaint = REC_STATE.with(|cell| {
+                let mut b = cell.borrow_mut();
+                let Some(s) = b.as_mut() else {
+                    return false;
+                };
+                let x = px_to_dip(x_px, s.dpi);
+                let y = px_to_dip(y_px, s.dpi);
+                let hit = s
+                    .hits
+                    .iter()
+                    .find(|(r, _)| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)
+                    .map(|(_, h)| *h);
+                if hit != s.hovered_hit {
+                    s.hovered_hit = hit;
+                    return true;
+                }
+                false
+            });
+            if repaint {
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x_px = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y_px = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let action = REC_STATE.with(|cell| {
+                let b = cell.borrow();
+                let s = b.as_ref()?;
+                let x = px_to_dip(x_px, s.dpi);
+                let y = px_to_dip(y_px, s.dpi);
+                let hit = s
+                    .hits
+                    .iter()
+                    .find(|(r, _)| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)
+                    .map(|(_, h)| *h)?;
+                Some((hit, s.finished_path.clone()))
+            });
+            if let Some((hit, path)) = action {
+                match hit {
+                    RecPillHit::Stop => stop_active_recording(),
+                    RecPillHit::OpenFolder => {
+                        if let Some(p) = path {
+                            reveal_in_explorer(&p);
+                        }
+                        hide_rec_pill();
+                    }
+                    RecPillHit::Play => {
+                        if let Some(p) = path {
+                            launch_path(&p.to_string_lossy());
+                        }
+                        hide_rec_pill();
+                    }
+                    RecPillHit::Close => hide_rec_pill(),
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == REC_TICK_TIMER_ID {
+                let should_hide = REC_STATE.with(|cell| {
+                    let mut b = cell.borrow_mut();
+                    let Some(s) = b.as_mut() else {
+                        return false;
+                    };
+                    if s.recorder.is_some() {
+                        s.pulse_phase += 0.16;
+                        return false;
+                    }
+                    if let Some(done_at) = s.finished_at {
+                        return done_at.elapsed().as_secs() >= 7;
+                    }
+                    false
+                });
+                if should_hide {
+                    hide_rec_pill();
+                } else {
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
             }
             LRESULT(0)

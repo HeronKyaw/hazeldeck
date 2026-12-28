@@ -81,7 +81,14 @@ pub fn load_or_create(path: &Path) -> Result<Config, ConfigError> {
         if let Some(legacy_path) = legacy_config_path(path) {
             if legacy_path.exists() {
                 match load_from_path(&legacy_path) {
-                    Ok(migrated) => {
+                    Ok(mut migrated) => {
+                        // Upgrade legacy default FluentNative preset to HazelDeck Signature
+                        // so migrated users immediately get the warm hazelnut-amber theme.
+                        if migrated.theme.preset == super::schema::ThemePreset::FluentNative
+                            && migrated.theme.accent_override.is_none()
+                        {
+                            migrated.theme.preset = super::schema::ThemePreset::HazelDeck;
+                        }
                         if let Err(err) = write_atomic(path, &migrated) {
                             warn!(
                                 from = %legacy_path.display(),

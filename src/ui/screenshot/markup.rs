@@ -22,10 +22,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, IDC_ARROW, IDC_CROSS, IDC_HAND,
-    LoadCursorW, RegisterClassW, SW_SHOW, SetCursor, SetForegroundWindow, ShowWindow, WM_CLOSE,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_SETCURSOR, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, IDC_ARROW, IDC_CROSS, IDC_HAND, KillTimer,
+    LoadCursorW, RegisterClassW, SW_SHOW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
@@ -39,12 +39,13 @@ use super::super::theme::{
     paint_glass_frame,
 };
 use super::capture::{
-    CapturedImage, copy_image_to_clipboard, crop_captured_image, reveal_in_explorer,
-    save_captured_image,
+    CapturedImage, copy_image_to_clipboard, crop_captured_image, open_folder_in_explorer,
+    reveal_in_explorer, save_captured_image,
 };
 
 const TOOLBAR_H_DIP: f32 = 52.0;
 const CANVAS_PAD_DIP: f32 = 16.0;
+const MARKUP_ANIM_TIMER_ID: usize = 89;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkupTool {
@@ -106,6 +107,8 @@ enum ToolbarHit {
     Save,
     Reveal,
     Delete,
+    ConfirmDeleteYes,
+    ConfirmDeleteCancel,
     Close,
 }
 
@@ -121,6 +124,7 @@ struct MarkupState {
     tokens: FluentTokens,
     image: CapturedImage,
     saved_path: Option<PathBuf>,
+    save_dir: PathBuf,
     format: ScreenshotFormat,
     annotations: Vec<Annotation>,
     active_tool: MarkupTool,
@@ -129,6 +133,8 @@ struct MarkupState {
     drag_start_img: (f32, f32),
     drag_cur_img: (f32, f32),
     hovered_btn: Option<ToolbarHit>,
+    hover_anim: f32,
+    confirm_delete: bool,
     status_toast: Option<String>,
     toolbar_hits: Vec<(D2D_RECT_F, ToolbarHit)>,
     canvas_rect_dip: D2D_RECT_F,
@@ -144,6 +150,7 @@ pub fn open_markup_editor(
     d2d: D2dContext,
     image: CapturedImage,
     saved_path: Option<PathBuf>,
+    save_dir: PathBuf,
     format: ScreenshotFormat,
     monitor: &MonitorInfo,
     tokens: FluentTokens,
@@ -236,6 +243,7 @@ pub fn open_markup_editor(
         tokens,
         image,
         saved_path,
+        save_dir,
         format,
         annotations: Vec::new(),
         active_tool: MarkupTool::Arrow,
@@ -244,6 +252,8 @@ pub fn open_markup_editor(
         drag_start_img: (0.0, 0.0),
         drag_cur_img: (0.0, 0.0),
         hovered_btn: None,
+        hover_anim: 0.0,
+        confirm_delete: false,
         status_toast: None,
         toolbar_hits: Vec::new(),
         canvas_rect_dip: D2D_RECT_F::default(),
@@ -503,48 +513,146 @@ impl MarkupState {
                 x += 26.0;
             }
 
-            // Right: Action buttons (Undo, Copy, Save, Reveal, Delete, Close)
-            let actions = [
-                (ToolbarHit::Close, '\u{E8BB}', false),
-                (ToolbarHit::Delete, '\u{E74D}', true),
-                (ToolbarHit::Reveal, '\u{E8B7}', false),
-                (ToolbarHit::Save, '\u{E74E}', false),
-                (ToolbarHit::Copy, '\u{E8C8}', false),
-                (ToolbarHit::Undo, '\u{E7A7}', false),
-            ];
+            // Right: Either Delete Confirmation bar or normal Action buttons
             let mut rx = w - 14.0;
-            for (hit, glyph, danger) in actions {
-                let r = D2D_RECT_F {
-                    left: rx - 34.0,
+            if self.confirm_delete {
+                let del_r = D2D_RECT_F {
+                    left: rx - 66.0,
+                    top: btn_y + 2.0,
+                    right: rx,
+                    bottom: btn_y + btn_h - 2.0,
+                };
+                let del_hov = self.hovered_btn == Some(ToolbarHit::ConfirmDeleteYes);
+                let del_bg = if del_hov {
+                    tokens.danger
+                } else {
+                    tokens.danger.with_alpha(0.84)
+                };
+                if let Ok(b) = rt.CreateSolidColorBrush(&to_d2d_color(del_bg), None) {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: del_r,
+                            radiusX: RADIUS_CONTROL,
+                            radiusY: RADIUS_CONTROL,
+                        },
+                        &b,
+                    );
+                }
+                if let Ok(fg) = rt.CreateSolidColorBrush(
+                    &to_d2d_color(ColorRgba::from_rgba_u8(255, 255, 255, 255)),
+                    None,
+                ) {
+                    let wide: Vec<u16> = "Delete".encode_utf16().collect();
+                    rt.DrawText(
+                        &wide,
+                        &self.label_fmt,
+                        &del_r,
+                        &fg,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+                self.toolbar_hits.push((del_r, ToolbarHit::ConfirmDeleteYes));
+                rx -= 72.0;
+
+                let can_r = D2D_RECT_F {
+                    left: rx - 64.0,
+                    top: btn_y + 2.0,
+                    right: rx,
+                    bottom: btn_y + btn_h - 2.0,
+                };
+                let can_hov = self.hovered_btn == Some(ToolbarHit::ConfirmDeleteCancel);
+                let can_bg = if can_hov {
+                    tokens.hover_fill
+                } else {
+                    tokens.card_bg
+                };
+                if let Ok(b) = rt.CreateSolidColorBrush(&to_d2d_color(can_bg), None) {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: can_r,
+                            radiusX: RADIUS_CONTROL,
+                            radiusY: RADIUS_CONTROL,
+                        },
+                        &b,
+                    );
+                }
+                if let Ok(fg) = rt.CreateSolidColorBrush(&to_d2d_color(tokens.text_primary), None)
+                {
+                    let wide: Vec<u16> = "Cancel".encode_utf16().collect();
+                    rt.DrawText(
+                        &wide,
+                        &self.label_fmt,
+                        &can_r,
+                        &fg,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+                self.toolbar_hits
+                    .push((can_r, ToolbarHit::ConfirmDeleteCancel));
+                rx -= 72.0;
+
+                let prompt_r = D2D_RECT_F {
+                    left: (rx - 130.0).max(x + 6.0),
                     top: btn_y,
                     right: rx,
                     bottom: btn_y + btn_h,
                 };
-                let hovered = self.hovered_btn == Some(hit);
-                self.paint_icon_btn(rt, r, glyph, false, hovered, danger);
-                self.toolbar_hits.push((r, hit));
-                rx -= 38.0;
-            }
-
-            // Status toast in center of toolbar
-            if let Some(msg) = &self.status_toast {
-                let text_rect = D2D_RECT_F {
-                    left: x + 8.0,
-                    top: btn_y,
-                    right: (rx - 8.0).max(x + 20.0),
-                    bottom: btn_y + btn_h,
-                };
-                if let Ok(tb) = rt.CreateSolidColorBrush(&to_d2d_color(tokens.text_secondary), None)
-                {
-                    let wide: Vec<u16> = msg.encode_utf16().collect();
+                if let Ok(pb) = rt.CreateSolidColorBrush(&to_d2d_color(tokens.danger), None) {
+                    let wide: Vec<u16> = "Delete screenshot?".encode_utf16().collect();
                     rt.DrawText(
                         &wide,
                         &self.label_fmt,
-                        &text_rect,
-                        &tb,
+                        &prompt_r,
+                        &pb,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
+                }
+            } else {
+                let actions = [
+                    (ToolbarHit::Close, '\u{E8BB}', false),
+                    (ToolbarHit::Delete, '\u{E74D}', true),
+                    (ToolbarHit::Reveal, '\u{E8B7}', false),
+                    (ToolbarHit::Save, '\u{E74E}', false),
+                    (ToolbarHit::Copy, '\u{E8C8}', false),
+                    (ToolbarHit::Undo, '\u{E7A7}', false),
+                ];
+                for (hit, glyph, danger) in actions {
+                    let r = D2D_RECT_F {
+                        left: rx - 34.0,
+                        top: btn_y,
+                        right: rx,
+                        bottom: btn_y + btn_h,
+                    };
+                    let hovered = self.hovered_btn == Some(hit);
+                    self.paint_icon_btn(rt, r, glyph, false, hovered, danger);
+                    self.toolbar_hits.push((r, hit));
+                    rx -= 38.0;
+                }
+
+                // Status toast in center of toolbar
+                if let Some(msg) = &self.status_toast {
+                    let text_rect = D2D_RECT_F {
+                        left: x + 8.0,
+                        top: btn_y,
+                        right: (rx - 8.0).max(x + 20.0),
+                        bottom: btn_y + btn_h,
+                    };
+                    if let Ok(tb) =
+                        rt.CreateSolidColorBrush(&to_d2d_color(tokens.text_secondary), None)
+                    {
+                        let wide: Vec<u16> = msg.encode_utf16().collect();
+                        rt.DrawText(
+                            &wide,
+                            &self.label_fmt,
+                            &text_rect,
+                            &tb,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
                 }
             }
 
@@ -639,12 +747,19 @@ impl MarkupState {
                 a: 0.0,
             }
         };
+        let lift = if hovered { self.hover_anim * 1.6 } else { 0.0 };
+        let anim_rect = D2D_RECT_F {
+            left: rect.left - lift * 0.5,
+            top: rect.top - lift,
+            right: rect.right + lift * 0.5,
+            bottom: rect.bottom - lift * 0.2,
+        };
         if bg.a > 0.01 {
             if let Ok(b) = unsafe { rt.CreateSolidColorBrush(&to_d2d_color(bg), None) } {
                 unsafe {
                     rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
-                            rect,
+                            rect: anim_rect,
                             radiusX: RADIUS_CONTROL,
                             radiusY: RADIUS_CONTROL,
                         },
@@ -662,7 +777,7 @@ impl MarkupState {
         };
         if let Ok(fb) = unsafe { rt.CreateSolidColorBrush(&to_d2d_color(fg), None) } {
             unsafe {
-                draw_fluent_glyph(rt, &self.icon_fmt, &fb, glyph, rect);
+                draw_fluent_glyph(rt, &self.icon_fmt, &fb, glyph, anim_rect);
             }
         }
     }
@@ -1087,11 +1202,42 @@ unsafe extern "system" fn markup_wndproc(
                     .map(|(_, h)| *h);
                 if hit != s.hovered_btn {
                     s.hovered_btn = hit;
+                    s.hover_anim = 0.0;
+                    unsafe {
+                        let _ = SetTimer(hwnd, MARKUP_ANIM_TIMER_ID, 16, None);
+                    }
                     return true;
                 }
                 false
             });
             if need_repaint {
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == MARKUP_ANIM_TIMER_ID {
+                let keep_going = MARKUP_STATE.with(|cell| {
+                    let mut b = cell.borrow_mut();
+                    let Some(s) = b.as_mut() else {
+                        return false;
+                    };
+                    let target = if s.hovered_btn.is_some() { 1.0 } else { 0.0 };
+                    s.hover_anim += (target - s.hover_anim) * 0.34;
+                    if (target - s.hover_anim).abs() < 0.02 {
+                        s.hover_anim = target;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !keep_going {
+                    unsafe {
+                        let _ = KillTimer(hwnd, MARKUP_ANIM_TIMER_ID);
+                    }
+                }
                 unsafe {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
@@ -1141,12 +1287,23 @@ unsafe extern "system" fn markup_wndproc(
                         ToolbarHit::Reveal => {
                             if let Some(p) = &s.saved_path {
                                 reveal_in_explorer(p);
+                            } else {
+                                open_folder_in_explorer(&s.save_dir);
                             }
-                            return ClickRes::None;
+                            s.status_toast = Some("Opened folder".to_string());
+                            return ClickRes::Repaint;
                         }
                         ToolbarHit::Delete => {
+                            s.confirm_delete = true;
+                            return ClickRes::Repaint;
+                        }
+                        ToolbarHit::ConfirmDeleteYes => {
                             s.do_delete();
                             return ClickRes::Close;
+                        }
+                        ToolbarHit::ConfirmDeleteCancel => {
+                            s.confirm_delete = false;
+                            return ClickRes::Repaint;
                         }
                         ToolbarHit::Close => return ClickRes::Close,
                     }
@@ -1205,44 +1362,67 @@ unsafe extern "system" fn markup_wndproc(
             let vk = wparam.0 as u16;
             let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
             if vk == VK_ESCAPE.0 {
-                close_markup_editor();
+                let canceled_confirm = MARKUP_STATE.with(|cell| {
+                    if let Some(s) = cell.borrow_mut().as_mut() {
+                        if s.confirm_delete {
+                            s.confirm_delete = false;
+                            return true;
+                        }
+                    }
+                    false
+                });
+                if canceled_confirm {
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                } else {
+                    close_markup_editor();
+                }
                 return LRESULT(0);
             }
             if vk == VK_DELETE.0 {
                 MARKUP_STATE.with(|cell| {
                     if let Some(s) = cell.borrow_mut().as_mut() {
-                        s.do_delete();
+                        s.confirm_delete = true;
                     }
                 });
-                close_markup_editor();
+                unsafe {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
                 return LRESULT(0);
             }
-            let repaint = MARKUP_STATE.with(|cell| {
+            let (repaint, should_close) = MARKUP_STATE.with(|cell| {
                 let mut borrow = cell.borrow_mut();
                 let Some(s) = borrow.as_mut() else {
-                    return false;
+                    return (false, false);
                 };
+                if s.confirm_delete && vk == VK_RETURN.0 {
+                    s.do_delete();
+                    return (false, true);
+                }
                 if ctrl && vk == b'Z' as u16 {
                     s.annotations.pop();
                     s.status_toast = Some("Undid last annotation".to_string());
-                    return true;
+                    return (true, false);
                 }
                 if ctrl && vk == b'C' as u16 {
                     s.do_copy();
-                    return true;
+                    return (true, false);
                 }
                 if ctrl && vk == b'S' as u16 {
                     s.do_save();
-                    return true;
+                    return (true, false);
                 }
                 if vk == VK_RETURN.0 {
                     s.do_save();
                     s.do_copy();
-                    return true;
+                    return (true, false);
                 }
-                false
+                (false, false)
             });
-            if repaint {
+            if should_close {
+                close_markup_editor();
+            } else if repaint {
                 unsafe {
                     let _ = InvalidateRect(hwnd, None, false);
                 }

@@ -7,7 +7,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
 };
 
-/// Draws the HazelDeck 4-pane Fluent shell emblem centered at `(cx, cy)`.
+/// Draws the custom HazelDeck emblem (stylized hazelnut crown above a floating dock pill)
+/// centered at `(cx, cy)` — crisp at 12–16 DIP in the Top Bar.
 pub unsafe fn draw_hazeldeck_logo(
     rt: &ID2D1HwndRenderTarget,
     brush: &ID2D1SolidColorBrush,
@@ -15,28 +16,66 @@ pub unsafe fn draw_hazeldeck_logo(
     cy: f32,
     size: f32,
 ) {
-    let half = size * 0.5;
-    let gap = (size * 0.14).max(1.4);
-    let cell = (size - gap) * 0.5;
-    let r = (cell * 0.24).clamp(1.0, 1.5);
-    for row in 0..2 {
-        for col in 0..2 {
-            let l = cx - half + (col as f32) * (cell + gap);
-            let t = cy - half + (row as f32) * (cell + gap);
-            let rr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: l,
-                    top: t,
-                    right: l + cell,
-                    bottom: t + cell,
-                },
-                radiusX: r,
-                radiusY: r,
-            };
-            unsafe {
-                rt.FillRoundedRectangle(&rr, brush);
-            }
+    let s = size.max(10.0);
+    // 1. Stylized hazelnut body (slightly flattened ellipse with pointed crown cap)
+    let nut_cy = cy - s * 0.10;
+    let nut_rx = s * 0.34;
+    let nut_ry = s * 0.29;
+    let nut = D2D1_ELLIPSE {
+        point: D2D_POINT_2F { x: cx, y: nut_cy },
+        radiusX: nut_rx,
+        radiusY: nut_ry,
+    };
+    unsafe {
+        rt.FillEllipse(&nut, brush);
+    }
+
+    // Small crown tip at the very top of the hazelnut
+    let tip = D2D1_ELLIPSE {
+        point: D2D_POINT_2F {
+            x: cx,
+            y: nut_cy - nut_ry * 0.88,
+        },
+        radiusX: s * 0.11,
+        radiusY: s * 0.12,
+    };
+    unsafe {
+        rt.FillEllipse(&tip, brush);
+    }
+
+    // Subtle twin side leaf tips flanking the hazelnut
+    let leaf_y = nut_cy - nut_ry * 0.18;
+    let leaf_dx = nut_rx * 1.12;
+    for dir in [-1.0_f32, 1.0_f32] {
+        let leaf = D2D1_ELLIPSE {
+            point: D2D_POINT_2F {
+                x: cx + dir * leaf_dx,
+                y: leaf_y,
+            },
+            radiusX: s * 0.13,
+            radiusY: s * 0.08,
+        };
+        unsafe {
+            rt.FillEllipse(&leaf, brush);
         }
+    }
+
+    // 2. Signature floating dock pill underneath the hazelnut
+    let dock_w = s * 0.88;
+    let dock_h = (s * 0.20).max(2.0);
+    let dock_top = cy + s * 0.28;
+    let dock_rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: cx - dock_w * 0.5,
+            top: dock_top,
+            right: cx + dock_w * 0.5,
+            bottom: dock_top + dock_h,
+        },
+        radiusX: dock_h * 0.5,
+        radiusY: dock_h * 0.5,
+    };
+    unsafe {
+        rt.FillRoundedRectangle(&dock_rr, brush);
     }
 }
 

@@ -19,11 +19,11 @@
 - **Floating Dock** — Bottom, Left, or Right edge anchoring, smooth hover magnification, live DWM window previews, drag-to-pin & drag-file-onto-app launch, pinned Folder Stacks, unread notification badges, progress strips, Recycle Bin integration, and Smart Auto-Hide (Intellihide).
 - **Top Bar** — Active app context, clickable & scrollable Windows Virtual Desktops (plus live **GlazeWM** / **Komorebi** workspace bridge), interactive Media / SMTC flyout with lyrics, iCal / Google / Outlook / Apple Calendar flyout, Wi-Fi / VPN / Bluetooth / Audio Mixer Control Center, live UIA System Tray, and opt-in CPU / RAM / Network / Weather pills (strictly paused when hidden or fullscreen).
 - **Spotlight Search (`Alt+Space`)** — Instant fuzzy search across installed `.lnk` & UWP apps, background file index (with native **Voidtools Everything IPC** support), inline math + unit & currency conversion, Clipboard History (`cb`), Web Search (`g `, `yt `, `gh `, `ddg `), Shell Runner (`> `), and System Actions.
-- **macOS-Style Screenshot & Quick Markup (`Ctrl+Shift+3 / 4 / 5`)** —
+- **macOS-Style Screenshot, Screen Recording & Quick Markup (`Ctrl+Shift+3 / 4 / 5`)** —
   - `Ctrl+Shift+3` — Instant full-screen capture
-  - `Ctrl+Shift+4` — Frozen-screen region selection; press **`Space`** to toggle **Window Capture** with soft macOS-style drop shadow & rounded transparent PNG
-  - `Ctrl+Shift+5` — Floating glass Screenshot Toolbar with 3s / 5s / 10s delay timer and cursor/shadow/clipboard toggles
-  - **Floating bottom-right preview thumbnail** (auto-dismissing, pauses on hover) + click to open the lazy-allocated **Quick Markup Editor** (Arrow, Box, Highlighter, Pixelate/Redact, Crop, Undo, Copy, Save)
+  - `Ctrl+Shift+4` — Frozen-screen selection & live mode-switcher bar; press **`Space`** to toggle **Window Capture** with soft macOS-style drop shadow & rounded transparent PNG
+  - `Ctrl+Shift+5` — Floating glass Toolbar with **native H.264 MP4 Screen Recording** (entire screen or selected area + pulsing live `REC` pill), `3s` / `5s` / `10s` delay timer, and cursor/shadow/clipboard toggles
+  - **Floating bottom-right preview thumbnail** (auto-dismissing, pauses on hover, 2-step delete confirmation) + click to open the lazy-allocated **Quick Markup Editor** (Arrow, Box, Highlighter, Pixelate/Redact, Crop, Undo, Copy, Save)
 - **App Launcher (`Ctrl+Alt+Space` or solo `Win` key)** — Fullscreen or floating app grid with folders and hidden-app controls.
 - **Window Overview / Mission Control (`Ctrl+Alt+Tab` or Hot Corner)** — Live DWM window tiles grouped by app with keyboard filter-to-focus.
 - **Icon-Only App Switcher (`Alt+Tab` & `Alt+\``)** — Fast macOS-style app-grouped MRU switcher.

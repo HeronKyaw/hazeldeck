@@ -1504,15 +1504,9 @@ fn paint_topbar(hwnd: HWND) {
                 let r = l + 26.0;
                 inst.hits.push(((l, r), TopBarHit::SystemMenu));
                 draw_btn_bg(TopBarHit::SystemMenu, l, r, false);
-                let logo_active = inst.hovered == Some(TopBarHit::SystemMenu)
-                    || inst.pressed == Some(TopBarHit::SystemMenu);
-                let logo_brush = if logo_active {
-                    accent.as_ref().or(tp.as_ref())
-                } else {
-                    tp.as_ref()
-                };
+                let logo_brush = accent.as_ref().or(tp.as_ref());
                 if let Some(lb) = logo_brush {
-                    draw_hazeldeck_logo(rt, lb, (l + r) * 0.5, cy, 11.5);
+                    draw_hazeldeck_logo(rt, lb, (l + r) * 0.5, cy, 13.0);
                 }
                 cursor_left = r + 2.0;
                 drew_left_item = true;

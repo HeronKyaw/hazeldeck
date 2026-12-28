@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::fs;
 use std::mem::size_of;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -492,6 +493,23 @@ pub fn build_screenshot_path(dir: &Path, format: ScreenshotFormat) -> PathBuf {
     candidate
 }
 
+/// Generates a macOS-style timestamped screen recording filename
+/// (`Screen Recording 2026-12-29 at 02.35.10.mp4`).
+pub fn build_recording_path(dir: &Path) -> PathBuf {
+    let st = unsafe { GetLocalTime() };
+    let base = format!(
+        "Screen Recording {:04}-{:02}-{:02} at {:02}.{:02}.{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    );
+    let mut candidate = dir.join(format!("{base}.mp4"));
+    let mut suffix = 2u32;
+    while candidate.exists() && suffix < 1000 {
+        candidate = dir.join(format!("{base} ({suffix}).mp4"));
+        suffix += 1;
+    }
+    candidate
+}
+
 /// Encodes and saves a `CapturedImage` to disk using Windows Imaging Component (WIC).
 pub fn save_captured_image(
     img: &CapturedImage,
@@ -675,9 +693,18 @@ pub fn copy_image_to_clipboard(img: &CapturedImage) -> bool {
 }
 
 /// Opens Windows File Explorer with the given screenshot file selected.
+/// Uses `raw_arg` so Windows Explorer receives `/select,"<path>"` without extra escaping
+/// around spaces in the filename, and falls back to opening the parent directory if needed.
 pub fn reveal_in_explorer(path: &Path) {
-    let arg = format!("/select,\"{}\"", path.display());
-    let _ = Command::new("explorer.exe").arg(arg).spawn();
+    if path.exists() {
+        let raw = format!("/select,\"{}\"", path.display());
+        if Command::new("explorer.exe").raw_arg(&raw).spawn().is_ok() {
+            return;
+        }
+    }
+    if let Some(parent) = path.parent() {
+        open_folder_in_explorer(parent);
+    }
 }
 
 /// Opens the screenshots directory in Windows File Explorer.
