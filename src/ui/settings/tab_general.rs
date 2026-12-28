@@ -90,7 +90,7 @@ pub(super) fn build_sections(_cfg: &Config) -> Vec<SettingsSection> {
                     keywords: "config toml file edit hotkeys overrides",
                     control: SettingControl::Action {
                         button: "Open config.toml",
-                        tone: ButtonTone::Neutral,
+                        tone: ButtonTone::Secondary,
                         kind: ActionKind::OpenConfigFile,
                     },
                 },
@@ -102,7 +102,7 @@ pub(super) fn build_sections(_cfg: &Config) -> Vec<SettingsSection> {
                     keywords: "logs diagnostics debug folder",
                     control: SettingControl::Action {
                         button: "Open Logs",
-                        tone: ButtonTone::Neutral,
+                        tone: ButtonTone::Secondary,
                         kind: ActionKind::OpenLogsFolder,
                     },
                 },
