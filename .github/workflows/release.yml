@@ -1,0 +1,79 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Build & Test (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --verbose
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Upload release binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hazeldeck-x64-binary
+          path: target/release/hazeldeck.exe
+
+  release:
+    name: Package & Publish GitHub Release
+    needs: check-and-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: hazeldeck-x64-binary
+          path: target/release
+
+      - name: Create portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/portable | Out-Null
+          Copy-Item target/release/hazeldeck.exe dist/portable/
+          Copy-Item config.example.toml dist/portable/
+          Copy-Item LICENSE dist/portable/
+          Copy-Item README.md dist/portable/
+          $tag = "${{ github.ref_name }}"
+          Compress-Archive -Path dist/portable/* -DestinationPath "dist/HazelDeck-$tag-x64-portable.zip" -Force
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          iscc installer/hazeldeck.iss
+          Copy-Item installer/Output/*.exe dist/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.zip
+            dist/*.exe

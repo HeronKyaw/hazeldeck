@@ -1,0 +1,199 @@
+# HazelDeck Configuration
+# Copy to %APPDATA%\HazelDeck\config.toml (created automatically on first launch).
+# Hot-reloaded on save; invalid edits are ignored and the last valid config stays active.
+
+schema_version = 1
+
+[general]
+log_level = "info"                # "error" | "warn" | "info" | "debug" | "trace"
+theme_mode = "system"             # "system" | "light" | "dark"
+backdrop = "mica"                 # "mica" | "acrylic" | "solid"
+fullscreen_bypass = true          # Suppress overlays on monitors running fullscreen apps
+start_with_windows = false        # Register HKCU\Software\Microsoft\Windows\CurrentVersion\Run entry
+
+[hotkeys]
+recovery = "Ctrl+Alt+Shift+R"     # Panic restore taskbar & reset AppBars
+search = "Alt+Space"
+launcher = "Ctrl+Alt+Space"
+overview = "Ctrl+Alt+Tab"         # Window Overview (Mission Control)
+switcher_same_app = "Alt+Grave"
+screenshot_fullscreen = "Ctrl+Shift+3"
+screenshot_region = "Ctrl+Shift+4" # Drag selection or press Space for Window capture
+screenshot_toolbar = "Ctrl+Shift+5" # Interactive screenshot & delay timer bar
+replace_win_key = true            # Solo Win key opens App Launcher instead of Start Menu (keeps Win+key shortcuts)
+
+[taskbar]
+# DEV GATE: Keep "auto_hide_dev_gate" until Phase 3+ stability sign-off.
+# "hidden_with_appbar" will NOT hide the taskbar unless allow_permanent_hide = true.
+mode = "auto_hide_dev_gate"       # "auto_hide_dev_gate" | "hidden_with_appbar" | "untouched"
+allow_permanent_hide = false
+restore_on_exit = true
+restore_on_panic = true
+
+[monitors]
+active_overlay_target = "cursor"  # "cursor" | "focused" | "primary"
+default_topbar = "all"            # "all" | "primary" | "none"
+default_dock = "primary"          # "all" | "primary" | "active" | "none"
+topbar_height_dip = 32
+dock_height_dip = 56              # Minimum Dock pill height (auto-expands to icon_size_dip + 16)
+dock_edge = "bottom"              # "bottom" | "left" | "right"
+
+# Example per-monitor override (uncomment and match your monitor ID from the HazelDeck log):
+# [[monitors.overrides]]
+# id = "DISPLAY\\DEL41A2\\..."
+# enabled = true
+# topbar = true
+# dock = false
+# dock_edge = "bottom"
+# ddc_ci_enabled = false
+# brightness_backend = "auto"     # "auto" | "wmi" | "ddc_ci" | "disabled"
+# ddc_min_brightness = 0
+# ddc_max_brightness = 100
+
+[hud]
+enabled = true
+click_through = true
+suppress_in_fullscreen = false    # Set true to hide Volume/Brightness HUD over fullscreen apps
+timeout_ms = 1400
+position = "bottom_center"        # "bottom_center" | "top_right"
+volume_step_percent = 2
+brightness_step_percent = 5
+
+[media_hw]
+ddc_ci_enabled = true
+ddc_timeout_ms = 250
+ddc_max_consecutive_failures = 3
+ddc_cooldown_ms = 50
+ddc_opt_out_monitors = []
+
+[search]
+max_results_rendered = 8
+max_results_per_category = 5
+debounce_ms = 25
+enable_math = true                # Inline math + unit & currency conversion (e.g. "10 km to mi", "50 usd to eur")
+enable_system_actions = true
+enable_uwp_apps = true
+enable_clipboard_history = true   # Type "cb" or "clip" in Spotlight to search recent clipboard text
+enable_web_search = true          # Prefix with "g ", "yt ", "ddg ", "gh ", or direct URLs
+enable_shell_runner = true        # Prefix with "> " to run a PowerShell command
+
+[search.file_index]
+enabled = true
+provider = "builtin"              # "builtin" | "everything_sdk" (uses Everything IPC if running) | "disabled"
+include_paths = [
+  "%USERPROFILE%\\Desktop",
+  "%USERPROFILE%\\Documents",
+  "%USERPROFILE%\\Downloads",
+]
+exclude_paths = ["node_modules", ".git", "target", ".venv", "AppData"]
+exclude_extensions = ["tmp", "log", "lock", "pdb"]
+max_indexed_files = 50000
+max_depth = 6
+scan_throttle_ms = 5
+rescan_interval_mins = 30
+
+[dock]
+pinned_apps = []
+pinned_folders = []               # e.g. ["%USERPROFILE%\\Downloads", "%USERPROFILE%\\Documents"]
+icon_size_dip = 42
+magnification = true
+magnification_scale = 1.38
+hover_preview_delay_ms = 220
+auto_hide = false
+smart_auto_hide = false           # Intellihide: hide Dock when any window overlaps it; reveal on edge hover
+show_running_divider = true
+show_recycle_bin = true
+show_badges = true                # Unread notification count badges on matching app icons
+show_progress = true              # Thin Fluent progress strip under downloading/copying apps
+
+# Example custom per-app icon, label, CLI args, and working directory override:
+# [[dock.pin_overrides]]
+# target = "code.exe"
+# label = "VS Code (Work)"
+# icon_path = "C:\\Icons\\vscode.png"
+# args = "--profile Work"
+# working_dir = "C:\\Development"
+
+[topbar]
+clock_format = "%a %b %d  %H:%M"
+show_system_menu = true
+show_launcher_button = false
+show_active_app = true
+show_window_title = false
+show_virtual_desktops = true      # Clickable & scrollable Windows Virtual Desktop pills
+show_tiling_wm = false            # Live GlazeWM / Komorebi workspace pills (replaces Virtual Desktops when active)
+tiling_wm_backend = "auto"        # "auto" | "glaze_wm" | "komorebi" | "disabled"
+show_media = true
+show_cpu = false                  # Opt-in CPU % pill (paused when Top Bar is hidden/fullscreen)
+show_ram = false                  # Opt-in RAM % pill
+show_net_speed = false            # Opt-in live network throughput pill
+show_weather = false              # Opt-in compact weather pill (refreshes every 30m)
+weather_location = ""             # Empty = auto by IP, or e.g. "Tokyo"
+show_search_button = true
+show_tray = true
+show_wifi = true
+show_battery = true
+battery_style = "beside"          # "beside" | "inside" | "icon_only" | "percent_only"
+show_network = true
+show_language = true
+show_control_center = true
+show_notifications = true
+center_clock = true
+right_items = ["media", "cpu", "ram", "net_speed", "weather", "search", "tray", "vpn", "wifi", "language", "battery", "control_center", "notifications"]
+
+[launcher]
+style = "fullscreen"              # "fullscreen" | "floating"
+columns = 6
+rows = 4
+icon_size_dip = 56
+hidden_apps = []
+folders = []
+
+[switcher]
+enabled = true
+icon_only = true
+show_all_monitors = true
+icon_size_dip = 56
+
+[notifications]
+banner_mode = "windows"           # "windows" (default) | "hazeldeck"
+position = "top_right"            # "top_left" | "top_center" | "top_right" | "middle_left" | "center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right"
+timeout_ms = 5000
+max_visible = 3
+
+[calendar]
+refresh_interval_minutes = 15
+
+# Connect Google Calendar, Outlook, Apple iCloud (Secret iCal / .ics URL), or local .ics files:
+# [[calendar.feeds]]
+# name = "Personal"
+# url = "https://calendar.google.com/calendar/ical/example/basic.ics"
+# color = "#3B82F6"
+# enabled = true
+
+[theme]
+preset = "hazel_deck"             # "hazel_deck" | "fluent_native" | "macos_floating_pill" | "linux_slim_bar" | "high_contrast_minimal"
+# accent_override = "#E0A552"
+# surface_tint_override = "#18181B"
+opacity = 0.86
+corner_radius_dip = 16.0
+dock_spacing_dip = 10.0
+topbar_floating = false
+
+[overview]
+enabled = true                    # Live DWM Window Overview (Mission Control)
+hot_corner = "none"               # "none" | "top_left" | "top_right" | "bottom_left" | "bottom_right"
+group_by_app = true
+
+[screenshot]
+enabled = true                    # macOS-style screenshots + floating preview + Quick Markup
+save_dir = "%USERPROFILE%\\Pictures\\Screenshots"
+format = "png"                    # "png" | "jpeg"
+copy_to_clipboard = true
+auto_save = true
+show_floating_thumbnail = true
+thumbnail_timeout_ms = 5000
+include_cursor = false
+window_shadow = true              # Soft macOS drop shadow on single-window captures
+shadow_padding_px = 28
+

@@ -1,0 +1,10 @@
+# HazelDeck Agent Rules
+
+- Follow `PLAN.md` strictly. Keep everything inside one Rust binary with clear internal module boundaries.
+- Never introduce WebView/Electron/Tauri, Node, or heavy background polling loops. Prefer Win32 event hooks and on-demand work.
+- Do not hide the stock Windows taskbar permanently in early phases; respect the `DEV GATE` (auto-hide fallback + `Ctrl+Alt+Shift+R` recovery).
+- Treat multi-monitor DPI scaling and fullscreen-app bypass as first-class requirements on every overlay.
+- Keep `config.toml` as the single config format. Any Settings UI must be lazy-created and torn down on close.
+- Bound external/hardware calls (especially DDC-CI and file indexing) with timeouts, cancellation, and per-display/per-path ignore rules so the UI thread never stalls.
+- Cache icons and thumbnails by key; never decode icons or scan directories inside `WM_PAINT` or `WH_KEYBOARD_LL` callbacks.
+- Surface Win32/COM/DDC errors with context and safe fallbacks rather than panicking the shell.
