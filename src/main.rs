@@ -1322,7 +1322,11 @@ fn drain_and_apply_events() {
                                 let tray_items = crate::platform::tray::query_running_tray_apps();
                                 for item in &tray_items {
                                     if !item.exe_path.is_empty() {
-                                        rt.state.request_icon_for_path(&item.exe_path);
+                                        rt.state.request_icon_for_path_with_hwnd(
+                                            &item.app_key,
+                                            &item.exe_path,
+                                            item.hwnd.unwrap_or(0),
+                                        );
                                     }
                                 }
                                 TopBarFlyouts::toggle_tray(

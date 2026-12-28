@@ -117,6 +117,14 @@ impl ShellState {
     }
 
     pub fn request_icon_for_path(&mut self, exe_path: &str) {
+        let app_key = std::path::Path::new(exe_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_else(|| exe_path.to_ascii_lowercase());
+        self.request_icon_for_path_with_hwnd(&app_key, exe_path, 0);
+    }
+
+    pub fn request_icon_for_path_with_hwnd(&mut self, app_key: &str, exe_path: &str, hwnd: isize) {
         let primary_dpi = self
             .monitors
             .iter()
@@ -124,11 +132,7 @@ impl ShellState {
             .map(|m| m.dpi)
             .unwrap_or(96);
         let bucket = dpi_to_bucket(primary_dpi);
-        let app_key = std::path::Path::new(exe_path)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_else(|| exe_path.to_ascii_lowercase());
-        self.request_icon_if_missing(&app_key, exe_path, 0, bucket);
+        self.request_icon_if_missing(app_key, exe_path, hwnd, bucket);
     }
 
     pub fn mark_notifications_seen(&mut self) {

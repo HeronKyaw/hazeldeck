@@ -11,7 +11,7 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+    EnumWindows, FindWindowExW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -171,6 +171,64 @@ pub fn query_running_tray_apps() -> Vec<TrayAppItem> {
         let _ = RegCloseKey(root);
     }
 
+    // Merge real live `Shell_NotifyIconW` registrations captured by TrayProxyService
+    // (catches freshly launched apps, 32-bit apps, and message-only tray apps even if
+    // NotifyIconSettings hasn't been flushed by Explorer yet).
+    if let Ok(guard) = tray_store().lock() {
+        for rec in guard.values() {
+            if rec.hwnd == 0 || !unsafe { IsWindow(HWND(rec.hwnd as *mut _)).as_bool() } {
+                continue;
+            }
+            let fname = rec.app_key.to_ascii_lowercase();
+            if fname.is_empty()
+                || fname == "explorer.exe"
+                || fname == "hazeldeck.exe"
+                || fname == "shellexperiencehost.exe"
+                || fname == "searchhost.exe"
+                || fname == "startmenuexperiencehost.exe"
+            {
+                continue;
+            }
+            if !seen_keys.insert(fname.clone()) {
+                continue;
+            }
+            let exe_path = if !rec.exe_path.is_empty() && Path::new(&rec.exe_path).exists() {
+                rec.exe_path.clone()
+            } else if let Some(p) = running.get(&fname) {
+                p.exe_path.clone()
+            } else {
+                rec.exe_path.clone()
+            };
+            let app_stem = Path::new(&exe_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&fname)
+                .to_string();
+            let short_tip = rec.tip.lines().next().unwrap_or("").trim().to_string();
+            let display_name = if !short_tip.is_empty() && short_tip.len() <= 42 {
+                short_tip.clone()
+            } else {
+                prettify_exe_stem(&app_stem)
+            };
+            let best_hwnd = running
+                .get(&fname)
+                .and_then(|p| p.best_hwnd)
+                .or(Some(rec.hwnd));
+            out.push(TrayAppItem {
+                name: display_name,
+                tooltip: if short_tip.is_empty() {
+                    prettify_exe_stem(&app_stem)
+                } else {
+                    short_tip
+                },
+                exe_path,
+                app_key: fname,
+                is_promoted: false,
+                hwnd: best_hwnd,
+            });
+        }
+    }
+
     // Add dynamically launched UIA tray icons not yet recorded in NotifyIconSettings
     for u in uia_live {
         let ul = u.name.to_ascii_lowercase();
@@ -237,6 +295,7 @@ fn query_uia_live_tray_buttons() -> Vec<UiaLiveTrayButton> {
 
     let targets = [
         (w!("Shell_TrayWnd"), true),
+        (w!("TopLevelWindowForOverflowXamlIsland"), false),
         (w!("NotifyIconOverflowWindow"), false),
     ];
 
@@ -312,6 +371,25 @@ fn collect_running_process_windows() -> HashMap<String, RunningProc> {
 
     unsafe {
         let _ = EnumWindows(Some(enum_tray_proc), LPARAM(ptr as isize));
+
+        // Also walk HWND_MESSAGE (-3) child windows: many background tray apps (Steam, Discord,
+        // OneDrive, VPNs, PowerToys, NVIDIA, etc.) only keep a message-only window when minimized
+        // to the hidden tray, which EnumWindows does not visit.
+        let hwnd_message = HWND(-3isize as *mut _);
+        let mut child = HWND::default();
+        let mut guard = 0usize;
+        while guard < 4096 {
+            guard += 1;
+            let Ok(next) = FindWindowExW(hwnd_message, child, PCWSTR::null(), PCWSTR::null())
+            else {
+                break;
+            };
+            if next.0.is_null() {
+                break;
+            }
+            let _ = enum_tray_proc(next, LPARAM(ptr as isize));
+            child = next;
+        }
     }
 
     map
