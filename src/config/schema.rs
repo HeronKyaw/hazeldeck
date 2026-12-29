@@ -185,9 +185,9 @@ impl Default for HotkeysConfig {
             launcher: "Ctrl+Alt+Space".to_string(),
             overview: "Ctrl+Alt+Tab".to_string(),
             switcher_same_app: "Alt+Grave".to_string(),
-            screenshot_fullscreen: "Ctrl+Shift+3".to_string(),
-            screenshot_region: "Ctrl+Shift+4".to_string(),
-            screenshot_toolbar: "Ctrl+Shift+5".to_string(),
+            screenshot_fullscreen: "Win+Shift+3".to_string(),
+            screenshot_region: "Win+Shift+4".to_string(),
+            screenshot_toolbar: "Win+Shift+5".to_string(),
             replace_win_key: true,
         }
     }

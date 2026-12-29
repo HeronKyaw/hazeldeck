@@ -306,8 +306,12 @@ fn main() {
                 "ScreenshotToolbar",
             ),
         ] {
-            if !spec.trim().is_empty() {
-                if let Err(err) = hotkeys.register(coordinator_hwnd, id, spec) {
+            let trimmed = spec.trim();
+            let handled_by_hook = trimmed.eq_ignore_ascii_case("Win+Shift+3")
+                || trimmed.eq_ignore_ascii_case("Win+Shift+4")
+                || trimmed.eq_ignore_ascii_case("Win+Shift+5");
+            if !trimmed.is_empty() && !handled_by_hook {
+                if let Err(err) = hotkeys.register(coordinator_hwnd, id, trimmed) {
                     warn!(error = %err, hotkey = label, "failed to register Screenshot hotkey");
                 }
             }

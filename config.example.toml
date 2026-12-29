@@ -17,9 +17,9 @@ search = "Alt+Space"
 launcher = "Ctrl+Alt+Space"
 overview = "Ctrl+Alt+Tab"         # Window Overview (Mission Control)
 switcher_same_app = "Alt+Grave"
-screenshot_fullscreen = "Ctrl+Shift+3"
-screenshot_region = "Ctrl+Shift+4" # Drag selection or press Space for Window capture
-screenshot_toolbar = "Ctrl+Shift+5" # Interactive screenshot & delay timer bar
+screenshot_fullscreen = "Win+Shift+3"
+screenshot_region = "Win+Shift+4" # Drag selection or press Space for Window capture
+screenshot_toolbar = "Win+Shift+5" # Interactive screenshot, screen record & delay timer bar
 replace_win_key = true            # Solo Win key opens App Launcher instead of Start Menu (keeps Win+key shortcuts)
 
 [taskbar]

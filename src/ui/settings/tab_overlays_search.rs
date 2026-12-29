@@ -261,8 +261,8 @@ pub(super) fn build_sections(cfg: &Config) -> Vec<SettingsSection> {
                 SettingRow {
                     key: "screenshot.enabled",
                     icon: '\u{E722}',
-                    label: "macOS-Style Screenshots",
-                    desc: "Ctrl+Shift+3 (Full), 4 (Area/Space=Window), 5 (Toolbar)",
+                    label: "macOS-Style Screenshots & Recording",
+                    desc: "Win+Shift+3 (Full), 4 (Area/Space=Window), 5 (Toolbar & Record)",
                     keywords: "screenshot capture snip macos markup",
                     control: SettingControl::Switch {
                         get: |c| c.screenshot.enabled,

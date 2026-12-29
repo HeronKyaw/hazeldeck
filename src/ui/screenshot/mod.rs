@@ -30,10 +30,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND,
     KillTimer, LoadCursorW, RegisterClassW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONDOWN, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR,
+    WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
@@ -138,11 +138,14 @@ struct OverlayState {
     start_px: (i32, i32),
     cur_px: (i32, i32),
     hovered_window_idx: Option<usize>,
+    win_highlight_rect: Option<D2D_RECT_F>,
     hovered_bar_btn: Option<ToolbarBtn>,
-    bar_hover_anim: f32,
+    bar_weights: [f32; 9],
+    enter_t: f32,
     bar_hits: Vec<(D2D_RECT_F, ToolbarBtn)>,
     tokens: FluentTokens,
     config: ScreenshotConfig,
+    topbar_height_dip: u32,
     active_monitor: MonitorInfo,
     backdrop: BackdropMode,
 }
@@ -157,13 +160,17 @@ struct ToolbarState {
     tokens: FluentTokens,
     backdrop: BackdropMode,
     config: ScreenshotConfig,
+    topbar_height_dip: u32,
     monitor: MonitorInfo,
     visible: bool,
     delay_secs: u8,
     countdown_remaining: u8,
     pending_action: Option<DelayedAction>,
     hovered_btn: Option<ToolbarBtn>,
-    hover_anim: f32,
+    btn_weights: [f32; 11],
+    enter_t: f32,
+    target_left_px: i32,
+    target_top_px: i32,
     hits: Vec<(D2D_RECT_F, ToolbarBtn)>,
 }
 
@@ -186,7 +193,11 @@ struct ThumbState {
     hovered: bool,
     tracking_mouse: bool,
     hovered_action: Option<ThumbAction>,
-    hover_anim: f32,
+    action_weights: [f32; 4],
+    enter_t: f32,
+    flash_alpha: f32,
+    target_left_px: i32,
+    target_top_px: i32,
     confirm_delete: bool,
     action_hits: Vec<(D2D_RECT_F, ThumbAction)>,
     shown_at: Instant,
@@ -203,11 +214,15 @@ struct RecordingPillState {
     dpi: u32,
     tokens: FluentTokens,
     backdrop: BackdropMode,
+    topbar_height_dip: u32,
     monitor: MonitorInfo,
     recorder: Option<ScreenRecorder>,
     finished_path: Option<PathBuf>,
     finished_at: Option<Instant>,
     pulse_phase: f32,
+    enter_t: f32,
+    target_left_px: i32,
+    target_top_px: i32,
     hovered_hit: Option<RecPillHit>,
     hits: Vec<(D2D_RECT_F, RecPillHit)>,
     visible: bool,
@@ -255,13 +270,17 @@ impl ScreenshotSurface {
             tokens: state.tokens,
             backdrop: state.config.general.backdrop,
             config: state.config.screenshot.clone(),
+            topbar_height_dip: state.config.monitors.topbar_height_dip,
             monitor: monitor.clone(),
             visible: false,
             delay_secs: 0,
             countdown_remaining: 0,
             pending_action: None,
             hovered_btn: None,
-            hover_anim: 0.0,
+            btn_weights: [0.0; 11],
+            enter_t: 1.0,
+            target_left_px: 0,
+            target_top_px: 0,
             hits: Vec::new(),
         };
         TOOLBAR_STATE.with(|cell| *cell.borrow_mut() = Some(tb_state));
@@ -287,7 +306,11 @@ impl ScreenshotSurface {
             hovered: false,
             tracking_mouse: false,
             hovered_action: None,
-            hover_anim: 0.0,
+            action_weights: [0.0; 4],
+            enter_t: 1.0,
+            flash_alpha: 0.0,
+            target_left_px: 0,
+            target_top_px: 0,
             confirm_delete: false,
             action_hits: Vec::new(),
             shown_at: Instant::now(),
@@ -296,8 +319,11 @@ impl ScreenshotSurface {
         };
         THUMB_STATE.with(|cell| *cell.borrow_mut() = Some(th_state));
 
-        // Create hidden floating Recording Pill window
+        // Create hidden floating Recording Pill window (excluded from screen capture!)
         let rec_hwnd = create_tool_window(w!("HazelDeck_ScreenRecorderPill"), rec_pill_wndproc)?;
+        unsafe {
+            let _ = SetWindowDisplayAffinity(rec_hwnd, WDA_EXCLUDEFROMCAPTURE);
+        }
         let rec_state = RecordingPillState {
             hwnd: rec_hwnd,
             d2d: d2d.clone(),
@@ -307,11 +333,15 @@ impl ScreenshotSurface {
             dpi: monitor.dpi.max(96),
             tokens: state.tokens,
             backdrop: state.config.general.backdrop,
+            topbar_height_dip: state.config.monitors.topbar_height_dip,
             monitor,
             recorder: None,
             finished_path: None,
             finished_at: None,
             pulse_phase: 0.0,
+            enter_t: 1.0,
+            target_left_px: 0,
+            target_top_px: 0,
             hovered_hit: None,
             hits: Vec::new(),
             visible: false,
@@ -327,6 +357,7 @@ impl ScreenshotSurface {
                 s.tokens = state.tokens;
                 s.backdrop = state.config.general.backdrop;
                 s.config = state.config.screenshot.clone();
+                s.topbar_height_dip = state.config.monitors.topbar_height_dip;
             }
         });
         THUMB_STATE.with(|cell| {
@@ -342,6 +373,7 @@ impl ScreenshotSurface {
             if let Some(s) = cell.borrow_mut().as_mut() {
                 s.tokens = state.tokens;
                 s.backdrop = state.config.general.backdrop;
+                s.topbar_height_dip = state.config.monitors.topbar_height_dip;
             }
         });
     }
@@ -397,6 +429,7 @@ impl ScreenshotSurface {
             self.d2d.clone(),
             OverlayMode::Region,
             state.config.screenshot.clone(),
+            state.config.monitors.topbar_height_dip,
             monitor,
             state.tokens,
             state.config.general.backdrop,
@@ -442,16 +475,21 @@ impl ScreenshotSurface {
             s.tokens = state.tokens;
             s.backdrop = state.config.general.backdrop;
             s.config = state.config.screenshot.clone();
+            s.topbar_height_dip = state.config.monitors.topbar_height_dip;
             s.visible = true;
             s.pending_action = None;
             s.countdown_remaining = 0;
             s.hovered_btn = None;
-            s.hover_anim = 0.0;
+            s.btn_weights = [0.0; 11];
+            s.enter_t = 0.0;
 
             let w_px = dip_to_px(TOOLBAR_W_DIP as i32, s.dpi);
             let h_px = dip_to_px(TOOLBAR_H_DIP as i32, s.dpi);
             let left_px = monitor.work_area.left + (monitor.work_area.width() - w_px) / 2;
             let top_px = monitor.work_area.bottom - h_px - dip_to_px(28, s.dpi);
+            s.target_left_px = left_px;
+            s.target_top_px = top_px;
+            let start_top_px = top_px + dip_to_px(28, s.dpi);
 
             apply_dwm_surface_style(s.hwnd, s.tokens.is_dark, s.backdrop);
             s.target = s
@@ -463,13 +501,14 @@ impl ScreenshotSurface {
                     s.hwnd,
                     HWND_TOPMOST,
                     left_px,
-                    top_px,
+                    start_top_px,
                     w_px,
                     h_px,
                     SWP_SHOWWINDOW,
                 );
                 let _ = ShowWindow(s.hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(s.hwnd);
+                let _ = SetTimer(s.hwnd, TOOLBAR_ANIM_TIMER_ID, 16, None);
                 let _ = InvalidateRect(s.hwnd, None, false);
             }
         });
@@ -611,6 +650,7 @@ fn start_screen_recording(
     width: i32,
     height: i32,
     cfg: &ScreenshotConfig,
+    topbar_height_dip: u32,
     monitor: &MonitorInfo,
     tokens: FluentTokens,
     backdrop: BackdropMode,
@@ -647,17 +687,24 @@ fn start_screen_recording(
         s.dpi = monitor.dpi.max(96);
         s.tokens = tokens;
         s.backdrop = backdrop;
+        s.topbar_height_dip = topbar_height_dip;
         s.recorder = Some(recorder);
         s.finished_path = None;
         s.finished_at = None;
         s.pulse_phase = 0.0;
+        s.enter_t = 0.0;
         s.hovered_hit = None;
         s.visible = true;
 
         let w_px = dip_to_px(REC_PILL_W_DIP as i32, s.dpi);
         let h_px = dip_to_px(REC_PILL_H_DIP as i32, s.dpi);
-        let left_px = monitor.work_area.left + (monitor.work_area.width() - w_px) / 2;
-        let top_px = monitor.work_area.top + dip_to_px(12, s.dpi);
+        let left_px = monitor.bounds.left + (monitor.bounds.width() - w_px) / 2;
+        // Always clear the Top Bar cleanly so the Recording Pill is never tucked behind it!
+        let min_top_below_bar = monitor.bounds.top + dip_to_px(topbar_height_dip as i32 + 16, s.dpi);
+        let top_px = min_top_below_bar.max(monitor.work_area.top + dip_to_px(16, s.dpi));
+        s.target_left_px = left_px;
+        s.target_top_px = top_px;
+        let start_top_px = top_px - dip_to_px(22, s.dpi);
 
         apply_dwm_surface_style(s.hwnd, s.tokens.is_dark, s.backdrop);
         s.target = s
@@ -666,17 +713,18 @@ fn start_screen_recording(
             .ok();
 
         unsafe {
+            let _ = SetWindowDisplayAffinity(s.hwnd, WDA_EXCLUDEFROMCAPTURE);
             let _ = SetWindowPos(
                 s.hwnd,
                 HWND_TOPMOST,
                 left_px,
-                top_px,
+                start_top_px,
                 w_px,
                 h_px,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = ShowWindow(s.hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetTimer(s.hwnd, REC_TICK_TIMER_ID, 50, None);
+            let _ = SetTimer(s.hwnd, REC_TICK_TIMER_ID, 33, None);
             let _ = InvalidateRect(s.hwnd, None, false);
         }
     });
@@ -721,6 +769,7 @@ fn start_capture_overlay(
     d2d: D2dContext,
     initial_mode: OverlayMode,
     config: ScreenshotConfig,
+    topbar_height_dip: u32,
     active_monitor: MonitorInfo,
     tokens: FluentTokens,
     backdrop: BackdropMode,
@@ -809,11 +858,14 @@ fn start_capture_overlay(
         start_px: (0, 0),
         cur_px: (vw / 2, vh / 2),
         hovered_window_idx: None,
+        win_highlight_rect: None,
         hovered_bar_btn: None,
-        bar_hover_anim: 0.0,
+        bar_weights: [0.0; 9],
+        enter_t: 0.0,
         bar_hits: Vec::new(),
         tokens,
         config,
+        topbar_height_dip,
         active_monitor,
         backdrop,
     };
@@ -824,6 +876,7 @@ fn start_capture_overlay(
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, vr.left, vr.top, vw, vh, SWP_SHOWWINDOW);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
+        let _ = SetTimer(hwnd, OVERLAY_ANIM_TIMER_ID, 16, None);
         let _ = InvalidateRect(hwnd, None, false);
     }
 }
@@ -884,7 +937,9 @@ fn show_thumbnail(
         s.visible = true;
         s.hovered = false;
         s.hovered_action = None;
-        s.hover_anim = 0.0;
+        s.action_weights = [0.0; 4];
+        s.enter_t = 0.0;
+        s.flash_alpha = 0.72;
         s.confirm_delete = false;
         s.copied_flash = cfg.copy_to_clipboard;
         s.shown_at = Instant::now();
@@ -895,6 +950,9 @@ fn show_thumbnail(
         let margin_px = dip_to_px(THUMB_MARGIN_DIP as i32, s.dpi);
         let left_px = monitor.work_area.right - w_px - margin_px;
         let top_px = monitor.work_area.bottom - h_px - margin_px;
+        s.target_left_px = left_px;
+        s.target_top_px = top_px;
+        let start_left_px = left_px + dip_to_px(48, s.dpi);
 
         apply_dwm_surface_style(s.hwnd, s.tokens.is_dark, s.backdrop);
         s.target = s
@@ -906,14 +964,15 @@ fn show_thumbnail(
             let _ = SetWindowPos(
                 s.hwnd,
                 HWND_TOPMOST,
-                left_px,
+                start_left_px,
                 top_px,
                 w_px,
                 h_px,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = ShowWindow(s.hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetTimer(s.hwnd, THUMB_TIMER_ID, 200, None);
+            let _ = SetTimer(s.hwnd, THUMB_TIMER_ID, 50, None);
+            let _ = SetTimer(s.hwnd, THUMB_ANIM_TIMER_ID, 16, None);
             let _ = InvalidateRect(s.hwnd, None, false);
         }
     });
@@ -991,11 +1050,12 @@ impl OverlayState {
                 );
             }
 
+            let ease = 1.0 - (1.0 - self.enter_t).powi(3);
             let scrim = ColorRgba {
                 r: 0.0,
                 g: 0.0,
                 b: 0.0,
-                a: 0.38,
+                a: 0.38 * ease,
             };
             let scrim_brush = rt.CreateSolidColorBrush(&to_d2d_color(scrim), None).ok();
 
@@ -1092,79 +1152,71 @@ impl OverlayState {
                         rt.FillRectangle(&full, sb);
                     }
                     if self.hovered_bar_btn.is_none() {
-                        if let Some(idx) = self.hovered_window_idx {
-                            if let Some(win) = self.windows.get(idx) {
-                                let r = D2D_RECT_F {
-                                    left: (win.rect.left - self.virtual_rect.left) as f32,
-                                    top: (win.rect.top - self.virtual_rect.top) as f32,
-                                    right: (win.rect.right - self.virtual_rect.left) as f32,
-                                    bottom: (win.rect.bottom - self.virtual_rect.top) as f32,
-                                };
-                                if let Ok(tint) = rt.CreateSolidColorBrush(
-                                    &to_d2d_color(tokens.accent.with_alpha(0.24)),
+                        if let Some(r) = self.win_highlight_rect {
+                            if let Ok(tint) = rt.CreateSolidColorBrush(
+                                &to_d2d_color(tokens.accent.with_alpha(0.24)),
+                                None,
+                            ) {
+                                rt.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: r,
+                                        radiusX: 10.0,
+                                        radiusY: 10.0,
+                                    },
+                                    &tint,
+                                );
+                            }
+                            if let Ok(border) = rt.CreateSolidColorBrush(
+                                &to_d2d_color(tokens.accent.with_alpha(0.95)),
+                                None,
+                            ) {
+                                rt.DrawRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: r,
+                                        radiusX: 10.0,
+                                        radiusY: 10.0,
+                                    },
+                                    &border,
+                                    2.5,
                                     None,
-                                ) {
-                                    rt.FillRoundedRectangle(
-                                        &D2D1_ROUNDED_RECT {
-                                            rect: r,
-                                            radiusX: 10.0,
-                                            radiusY: 10.0,
-                                        },
-                                        &tint,
-                                    );
-                                }
-                                if let Ok(border) = rt.CreateSolidColorBrush(
-                                    &to_d2d_color(tokens.accent.with_alpha(0.95)),
-                                    None,
-                                ) {
-                                    rt.DrawRoundedRectangle(
-                                        &D2D1_ROUNDED_RECT {
-                                            rect: r,
-                                            radiusX: 10.0,
-                                            radiusY: 10.0,
-                                        },
-                                        &border,
-                                        2.5,
-                                        None,
-                                    );
-                                }
-                                let cx = (r.left + r.right) * 0.5;
-                                let cy = (r.top + r.bottom) * 0.5;
-                                let cam_rect = D2D_RECT_F {
-                                    left: cx - 28.0,
-                                    top: cy - 28.0,
-                                    right: cx + 28.0,
-                                    bottom: cy + 28.0,
-                                };
-                                if let Ok(bg) = rt.CreateSolidColorBrush(
-                                    &to_d2d_color(ColorRgba {
-                                        r: 0.08,
-                                        g: 0.10,
-                                        b: 0.14,
-                                        a: 0.86,
-                                    }),
-                                    None,
-                                ) {
-                                    rt.FillRoundedRectangle(
-                                        &D2D1_ROUNDED_RECT {
-                                            rect: cam_rect,
-                                            radiusX: 28.0,
-                                            radiusY: 28.0,
-                                        },
-                                        &bg,
-                                    );
-                                }
-                                if let Ok(fg) = rt.CreateSolidColorBrush(
-                                    &to_d2d_color(ColorRgba {
-                                        r: 1.0,
-                                        g: 1.0,
-                                        b: 1.0,
-                                        a: 0.96,
-                                    }),
-                                    None,
-                                ) {
-                                    draw_fluent_glyph(rt, &self.icon_fmt, &fg, '\u{E722}', cam_rect);
-                                }
+                                );
+                            }
+                            let cx = (r.left + r.right) * 0.5;
+                            let cy = (r.top + r.bottom) * 0.5;
+                            let cam_rect = D2D_RECT_F {
+                                left: cx - 28.0,
+                                top: cy - 28.0,
+                                right: cx + 28.0,
+                                bottom: cy + 28.0,
+                            };
+                            if let Ok(bg) = rt.CreateSolidColorBrush(
+                                &to_d2d_color(ColorRgba {
+                                    r: 0.08,
+                                    g: 0.10,
+                                    b: 0.14,
+                                    a: 0.86,
+                                }),
+                                None,
+                            ) {
+                                rt.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: cam_rect,
+                                        radiusX: 28.0,
+                                        radiusY: 28.0,
+                                    },
+                                    &bg,
+                                );
+                            }
+                            if let Ok(fg) = rt.CreateSolidColorBrush(
+                                &to_d2d_color(ColorRgba {
+                                    r: 1.0,
+                                    g: 1.0,
+                                    b: 1.0,
+                                    a: 0.96,
+                                }),
+                                None,
+                            ) {
+                                draw_fluent_glyph(rt, &self.icon_fmt, &fg, '\u{E722}', cam_rect);
                             }
                         }
                     }
@@ -1181,11 +1233,12 @@ impl OverlayState {
                     - self.virtual_rect.left) as f32;
                 let mon_bottom =
                     (self.active_monitor.work_area.bottom - self.virtual_rect.top) as f32;
+                let slide_y = (1.0 - ease) * 32.0 * scale;
                 let bar_rect = D2D_RECT_F {
                     left: mon_cx - bar_w * 0.5,
-                    top: mon_bottom - bar_h - 24.0 * scale,
+                    top: mon_bottom - bar_h - 24.0 * scale + slide_y,
                     right: mon_cx + bar_w * 0.5,
-                    bottom: mon_bottom - 24.0 * scale,
+                    bottom: mon_bottom - 24.0 * scale + slide_y,
                 };
 
                 if let Ok(bg) = rt.CreateSolidColorBrush(
@@ -1264,18 +1317,14 @@ impl OverlayState {
                     / items.len() as f32;
                 let mut bx = bar_rect.left + pad;
 
-                for (btn, glyph, label, active, is_rec_btn) in items {
-                    let hovered = self.hovered_bar_btn == Some(btn);
-                    let lift = if hovered {
-                        self.bar_hover_anim * 2.2 * scale
-                    } else {
-                        0.0
-                    };
+                for (idx, (btn, glyph, label, active, is_rec_btn)) in items.into_iter().enumerate() {
+                    let wt = self.bar_weights[idx];
+                    let lift = wt * 3.0 * scale;
                     let r = D2D_RECT_F {
-                        left: bx,
+                        left: bx - wt * 1.2 * scale,
                         top: bar_rect.top + 6.0 * scale - lift,
-                        right: bx + btn_w,
-                        bottom: bar_rect.bottom - 6.0 * scale - lift * 0.3,
+                        right: bx + btn_w + wt * 1.2 * scale,
+                        bottom: bar_rect.bottom - 6.0 * scale - lift * 0.25,
                     };
                     let hit_r = D2D_RECT_F {
                         left: bx,
@@ -1285,12 +1334,16 @@ impl OverlayState {
                     };
                     let bg = if active {
                         if is_rec_btn {
-                            tokens.danger.with_alpha(0.28)
+                            tokens.danger.with_alpha(0.28 + wt * 0.10)
                         } else {
-                            tokens.accent.with_alpha(0.28)
+                            tokens.accent.with_alpha(0.26 + wt * 0.12)
                         }
-                    } else if hovered {
-                        tokens.hover_fill
+                    } else if wt > 0.01 {
+                        if is_rec_btn {
+                            tokens.danger_soft.with_alpha(tokens.danger_soft.a * wt)
+                        } else {
+                            tokens.hover_fill.with_alpha(tokens.hover_fill.a * wt)
+                        }
                     } else {
                         ColorRgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
                     };
@@ -1310,8 +1363,10 @@ impl OverlayState {
                         tokens.danger
                     } else if active {
                         tokens.accent
-                    } else if is_rec_btn && hovered {
+                    } else if is_rec_btn && wt > 0.25 {
                         tokens.danger
+                    } else if wt > 0.35 {
+                        tokens.accent
                     } else {
                         tokens.text_primary
                     };
@@ -1489,14 +1544,65 @@ unsafe extern "system" fn overlay_wndproc(
                     let Some(s) = b.as_mut() else {
                         return false;
                     };
-                    let target = if s.hovered_bar_btn.is_some() { 1.0 } else { 0.0 };
-                    s.bar_hover_anim += (target - s.bar_hover_anim) * 0.34;
-                    if (target - s.bar_hover_anim).abs() < 0.02 {
-                        s.bar_hover_anim = target;
-                        false
-                    } else {
-                        true
+                    let mut animating = false;
+                    if s.enter_t < 1.0 {
+                        s.enter_t = (s.enter_t + 0.11).min(1.0);
+                        animating = true;
                     }
+                    let bar_btns = [
+                        ToolbarBtn::EntireScreen,
+                        ToolbarBtn::Window,
+                        ToolbarBtn::Selection,
+                        ToolbarBtn::RecordScreen,
+                        ToolbarBtn::RecordArea,
+                        ToolbarBtn::ToggleCursor,
+                        ToolbarBtn::ToggleShadow,
+                        ToolbarBtn::OpenFolder,
+                        ToolbarBtn::Close,
+                    ];
+                    for (i, btn) in bar_btns.iter().enumerate() {
+                        let target = if s.hovered_bar_btn == Some(*btn) { 1.0 } else { 0.0 };
+                        let diff = target - s.bar_weights[i];
+                        if diff.abs() > 0.015 {
+                            s.bar_weights[i] += diff * 0.28;
+                            animating = true;
+                        } else {
+                            s.bar_weights[i] = target;
+                        }
+                    }
+                    // Smoothly glide the window highlight rect in Window mode
+                    if s.mode == OverlayMode::Window {
+                        if let Some(idx) = s.hovered_window_idx {
+                            if let Some(win) = s.windows.get(idx) {
+                                let tgt = D2D_RECT_F {
+                                    left: (win.rect.left - s.virtual_rect.left) as f32,
+                                    top: (win.rect.top - s.virtual_rect.top) as f32,
+                                    right: (win.rect.right - s.virtual_rect.left) as f32,
+                                    bottom: (win.rect.bottom - s.virtual_rect.top) as f32,
+                                };
+                                if let Some(cur) = &mut s.win_highlight_rect {
+                                    let dl = tgt.left - cur.left;
+                                    let dt = tgt.top - cur.top;
+                                    let dr = tgt.right - cur.right;
+                                    let db = tgt.bottom - cur.bottom;
+                                    if dl.abs() + dt.abs() + dr.abs() + db.abs() > 1.5 {
+                                        cur.left += dl * 0.32;
+                                        cur.top += dt * 0.32;
+                                        cur.right += dr * 0.32;
+                                        cur.bottom += db * 0.32;
+                                        animating = true;
+                                    } else {
+                                        *cur = tgt;
+                                    }
+                                } else {
+                                    s.win_highlight_rect = Some(tgt);
+                                }
+                            }
+                        } else {
+                            s.win_highlight_rect = None;
+                        }
+                    }
+                    animating
                 });
                 if !keep {
                     unsafe {
@@ -1527,14 +1633,19 @@ unsafe extern "system" fn overlay_wndproc(
                             .map(|(_, b)| *b);
                         if hit != s.hovered_bar_btn {
                             s.hovered_bar_btn = hit;
-                            s.bar_hover_anim = 0.0;
                             unsafe {
                                 let _ = SetTimer(hwnd, OVERLAY_ANIM_TIMER_ID, 16, None);
                             }
                         }
                     }
                     if s.mode == OverlayMode::Window && s.hovered_bar_btn.is_none() {
+                        let prev = s.hovered_window_idx;
                         s.update_hovered_window(x, y);
+                        if s.hovered_window_idx != prev {
+                            unsafe {
+                                let _ = SetTimer(hwnd, OVERLAY_ANIM_TIMER_ID, 16, None);
+                            }
+                        }
                     }
                 }
             });
@@ -1680,6 +1791,8 @@ unsafe extern "system" fn overlay_wndproc(
                     finalize_capture(img, &cfg, &mon, tokens, backdrop);
                 }
                 OverlayClick::RecordFull(cfg, mon, tokens, backdrop) => {
+                    let tb_h = OVERLAY_STATE
+                        .with(|c| c.borrow().as_ref().map(|s| s.topbar_height_dip).unwrap_or(32));
                     let b = mon.bounds;
                     start_screen_recording(
                         b.left,
@@ -1687,6 +1800,7 @@ unsafe extern "system" fn overlay_wndproc(
                         b.width(),
                         b.height(),
                         &cfg,
+                        tb_h,
                         &mon,
                         tokens,
                         backdrop,
@@ -1762,7 +1876,9 @@ unsafe extern "system" fn overlay_wndproc(
                     finalize_capture(img, &cfg, &mon, tokens, backdrop);
                 }
                 DragFinish::Record(l, t, w, h, cfg, mon, tokens, backdrop) => {
-                    start_screen_recording(l, t, w, h, &cfg, &mon, tokens, backdrop);
+                    let tb_h = OVERLAY_STATE
+                        .with(|c| c.borrow().as_ref().map(|s| s.topbar_height_dip).unwrap_or(32));
+                    start_screen_recording(l, t, w, h, &cfg, tb_h, &mon, tokens, backdrop);
                 }
                 DragFinish::None => unsafe {
                     let _ = InvalidateRect(hwnd, None, false);
@@ -1883,14 +1999,14 @@ impl ToolbarState {
             let btn_w = (w - pad * 2.0 - gap * (items.len() as f32 - 1.0)) / items.len() as f32;
             let mut x = pad;
 
-            for (btn, glyph, label, active, is_rec) in items {
-                let hovered = self.hovered_btn == Some(btn);
-                let lift = if hovered { self.hover_anim * 2.0 } else { 0.0 };
+            for (idx, (btn, glyph, label, active, is_rec)) in items.into_iter().enumerate() {
+                let wt = self.btn_weights[idx];
+                let lift = wt * 2.8;
                 let r = D2D_RECT_F {
-                    left: x,
+                    left: x - wt * 0.8,
                     top: 7.0 - lift,
-                    right: x + btn_w,
-                    bottom: h - 7.0 - lift * 0.3,
+                    right: x + btn_w + wt * 0.8,
+                    bottom: h - 7.0 - lift * 0.25,
                 };
                 let hit_r = D2D_RECT_F {
                     left: x,
@@ -1899,11 +2015,11 @@ impl ToolbarState {
                     bottom: h - 5.0,
                 };
                 let bg = if active {
-                    tokens.accent.with_alpha(0.26)
-                } else if hovered && is_rec {
-                    tokens.danger_soft
-                } else if hovered {
-                    tokens.hover_fill
+                    tokens.accent.with_alpha(0.24 + wt * 0.14)
+                } else if wt > 0.01 && is_rec {
+                    tokens.danger_soft.with_alpha(tokens.danger_soft.a * wt)
+                } else if wt > 0.01 {
+                    tokens.hover_fill.with_alpha(tokens.hover_fill.a * wt)
                 } else {
                     ColorRgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
                 };
@@ -1919,9 +2035,9 @@ impl ToolbarState {
                         );
                     }
                 }
-                let fg_col = if is_rec && hovered {
+                let fg_col = if is_rec && wt > 0.25 {
                     tokens.danger
-                } else if active {
+                } else if active || wt > 0.35 {
                     tokens.accent
                 } else {
                     tokens.text_primary
@@ -1972,6 +2088,7 @@ fn execute_toolbar_action(action: DelayedAction) {
             (
                 s.d2d.clone(),
                 s.config.clone(),
+                s.topbar_height_dip,
                 s.monitor.clone(),
                 s.tokens,
                 s.backdrop,
@@ -1979,7 +2096,7 @@ fn execute_toolbar_action(action: DelayedAction) {
         })
     });
     hide_toolbar();
-    let Some((d2d, cfg, monitor, tokens, backdrop)) = ctx else {
+    let Some((d2d, cfg, tb_h, monitor, tokens, backdrop)) = ctx else {
         return;
     };
     match action {
@@ -1992,10 +2109,10 @@ fn execute_toolbar_action(action: DelayedAction) {
             }
         }
         DelayedAction::Region => {
-            start_capture_overlay(d2d, OverlayMode::Region, cfg, monitor, tokens, backdrop);
+            start_capture_overlay(d2d, OverlayMode::Region, cfg, tb_h, monitor, tokens, backdrop);
         }
         DelayedAction::Window => {
-            start_capture_overlay(d2d, OverlayMode::Window, cfg, monitor, tokens, backdrop);
+            start_capture_overlay(d2d, OverlayMode::Window, cfg, tb_h, monitor, tokens, backdrop);
         }
         DelayedAction::RecordScreen => {
             let b = monitor.bounds;
@@ -2005,6 +2122,7 @@ fn execute_toolbar_action(action: DelayedAction) {
                 b.width(),
                 b.height(),
                 &cfg,
+                tb_h,
                 &monitor,
                 tokens,
                 backdrop,
@@ -2015,6 +2133,7 @@ fn execute_toolbar_action(action: DelayedAction) {
                 d2d,
                 OverlayMode::RecordRegion,
                 cfg,
+                tb_h,
                 monitor,
                 tokens,
                 backdrop,
@@ -2075,7 +2194,6 @@ unsafe extern "system" fn toolbar_wndproc(
                     .map(|(_, b)| *b);
                 if hit != s.hovered_btn {
                     s.hovered_btn = hit;
-                    s.hover_anim = 0.0;
                     unsafe {
                         let _ = SetTimer(hwnd, TOOLBAR_ANIM_TIMER_ID, 16, None);
                     }
@@ -2203,20 +2321,58 @@ unsafe extern "system" fn toolbar_wndproc(
         }
         WM_TIMER => {
             if wparam.0 == TOOLBAR_ANIM_TIMER_ID {
-                let keep = TOOLBAR_STATE.with(|cell| {
+                let (keep, slide_pos) = TOOLBAR_STATE.with(|cell| {
                     let mut b = cell.borrow_mut();
                     let Some(s) = b.as_mut() else {
-                        return false;
+                        return (false, None);
                     };
-                    let target = if s.hovered_btn.is_some() { 1.0 } else { 0.0 };
-                    s.hover_anim += (target - s.hover_anim) * 0.34;
-                    if (target - s.hover_anim).abs() < 0.02 {
-                        s.hover_anim = target;
-                        false
-                    } else {
-                        true
+                    let mut animating = false;
+                    let mut pos = None;
+                    if s.enter_t < 1.0 {
+                        s.enter_t = (s.enter_t + 0.11).min(1.0);
+                        let ease = 1.0 - (1.0 - s.enter_t).powi(3);
+                        let offset = ((1.0 - ease) * dip_to_px(28, s.dpi) as f32).round() as i32;
+                        pos = Some((s.target_left_px, s.target_top_px + offset));
+                        animating = true;
                     }
+                    let btns = [
+                        ToolbarBtn::EntireScreen,
+                        ToolbarBtn::Window,
+                        ToolbarBtn::Selection,
+                        ToolbarBtn::RecordScreen,
+                        ToolbarBtn::RecordArea,
+                        ToolbarBtn::TimerCycle,
+                        ToolbarBtn::ToggleCursor,
+                        ToolbarBtn::ToggleShadow,
+                        ToolbarBtn::ToggleClipboard,
+                        ToolbarBtn::OpenFolder,
+                        ToolbarBtn::Close,
+                    ];
+                    for (i, btn) in btns.iter().enumerate() {
+                        let target = if s.hovered_btn == Some(*btn) { 1.0 } else { 0.0 };
+                        let diff = target - s.btn_weights[i];
+                        if diff.abs() > 0.015 {
+                            s.btn_weights[i] += diff * 0.28;
+                            animating = true;
+                        } else {
+                            s.btn_weights[i] = target;
+                        }
+                    }
+                    (animating, pos)
                 });
+                if let Some((lx, ty)) = slide_pos {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND::default(),
+                            lx,
+                            ty,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
                 if !keep {
                     unsafe {
                         let _ = KillTimer(hwnd, TOOLBAR_ANIM_TIMER_ID);
@@ -2343,6 +2499,51 @@ impl ThumbState {
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                     None,
                 );
+                // Crisp macOS-style white shutter flash fade on capture arrival
+                if self.flash_alpha > 0.01 {
+                    if let Ok(fb) = rt.CreateSolidColorBrush(
+                        &to_d2d_color(ColorRgba {
+                            r: 1.0,
+                            g: 1.0,
+                            b: 1.0,
+                            a: self.flash_alpha,
+                        }),
+                        None,
+                    ) {
+                        rt.FillRectangle(&dest, &fb);
+                    }
+                }
+            }
+
+            // Live subtle auto-dismiss countdown progress strip along the very bottom edge
+            if !self.confirm_delete && self.timeout_ms > 0 {
+                let frac = if self.hovered {
+                    1.0
+                } else {
+                    let elapsed = self.shown_at.elapsed().as_millis() as f32;
+                    (1.0 - elapsed / self.timeout_ms as f32).clamp(0.0, 1.0)
+                };
+                let bar_w = (w - 24.0) * frac;
+                if bar_w > 1.0 {
+                    if let Ok(pb) = rt.CreateSolidColorBrush(
+                        &to_d2d_color(tokens.accent.with_alpha(0.65)),
+                        None,
+                    ) {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: 12.0,
+                                    top: h - 3.5,
+                                    right: 12.0 + bar_w,
+                                    bottom: h - 1.5,
+                                },
+                                radiusX: 1.0,
+                                radiusY: 1.0,
+                            },
+                            &pb,
+                        );
+                    }
+                }
             }
 
             let bar_top = h - footer_h - 4.0;
@@ -2445,13 +2646,13 @@ impl ThumbState {
                     (ThumbAction::Delete, '\u{E74D}'),
                 ];
                 let mut rx = w - 10.0;
-                for (act, glyph) in actions.into_iter().rev() {
-                    let hovered = self.hovered_action == Some(act);
-                    let lift = if hovered { self.hover_anim * 1.6 } else { 0.0 };
+                for (i, (act, glyph)) in actions.into_iter().rev().enumerate() {
+                    let wt = self.action_weights[i];
+                    let lift = wt * 2.2;
                     let r = D2D_RECT_F {
-                        left: rx - 28.0,
+                        left: rx - 28.0 - wt * 0.6,
                         top: bar_top - lift,
-                        right: rx,
+                        right: rx + wt * 0.6,
                         bottom: bar_top + 26.0 - lift * 0.2,
                     };
                     let hit_r = D2D_RECT_F {
@@ -2460,11 +2661,11 @@ impl ThumbState {
                         right: rx,
                         bottom: bar_top + 26.0,
                     };
-                    if hovered {
+                    if wt > 0.01 {
                         let bg = if act == ThumbAction::Delete {
-                            tokens.danger_soft
+                            tokens.danger_soft.with_alpha(tokens.danger_soft.a * wt)
                         } else {
-                            tokens.hover_fill
+                            tokens.hover_fill.with_alpha(tokens.hover_fill.a * wt)
                         };
                         if let Ok(b) = rt.CreateSolidColorBrush(&to_d2d_color(bg), None) {
                             rt.FillRoundedRectangle(
@@ -2477,9 +2678,9 @@ impl ThumbState {
                             );
                         }
                     }
-                    let fg_col = if hovered && act == ThumbAction::Delete {
+                    let fg_col = if wt > 0.25 && act == ThumbAction::Delete {
                         tokens.danger
-                    } else if hovered {
+                    } else if wt > 0.25 {
                         tokens.accent
                     } else {
                         tokens.text_primary
@@ -2584,7 +2785,6 @@ unsafe extern "system" fn thumb_wndproc(
                 let changed = hit != s.hovered_action;
                 if changed {
                     s.hovered_action = hit;
-                    s.hover_anim = 0.0;
                     unsafe {
                         let _ = SetTimer(hwnd, THUMB_ANIM_TIMER_ID, 16, None);
                     }
@@ -2730,20 +2930,59 @@ unsafe extern "system" fn thumb_wndproc(
         }
         WM_TIMER => {
             if wparam.0 == THUMB_ANIM_TIMER_ID {
-                let keep = THUMB_STATE.with(|cell| {
+                let (keep, slide_pos) = THUMB_STATE.with(|cell| {
                     let mut b = cell.borrow_mut();
                     let Some(s) = b.as_mut() else {
-                        return false;
+                        return (false, None);
                     };
-                    let target = if s.hovered_action.is_some() { 1.0 } else { 0.0 };
-                    s.hover_anim += (target - s.hover_anim) * 0.34;
-                    if (target - s.hover_anim).abs() < 0.02 {
-                        s.hover_anim = target;
-                        false
-                    } else {
-                        true
+                    let mut animating = false;
+                    let mut pos = None;
+                    if s.enter_t < 1.0 {
+                        s.enter_t = (s.enter_t + 0.10).min(1.0);
+                        let ease = 1.0 - (1.0 - s.enter_t).powi(3);
+                        let offset = ((1.0 - ease) * dip_to_px(48, s.dpi) as f32).round() as i32;
+                        pos = Some((s.target_left_px + offset, s.target_top_px));
+                        animating = true;
                     }
+                    if s.flash_alpha > 0.01 {
+                        s.flash_alpha *= 0.80;
+                        if s.flash_alpha < 0.01 {
+                            s.flash_alpha = 0.0;
+                        } else {
+                            animating = true;
+                        }
+                    }
+                    let acts = [
+                        ThumbAction::Delete,
+                        ThumbAction::Reveal,
+                        ThumbAction::Copy,
+                        ThumbAction::Markup,
+                    ];
+                    for (i, act) in acts.iter().enumerate() {
+                        let target = if s.hovered_action == Some(*act) { 1.0 } else { 0.0 };
+                        let diff = target - s.action_weights[i];
+                        if diff.abs() > 0.015 {
+                            s.action_weights[i] += diff * 0.28;
+                            animating = true;
+                        } else {
+                            s.action_weights[i] = target;
+                        }
+                    }
+                    (animating, pos)
                 });
+                if let Some((lx, ty)) = slide_pos {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND::default(),
+                            lx,
+                            ty,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
                 if !keep {
                     unsafe {
                         let _ = KillTimer(hwnd, THUMB_ANIM_TIMER_ID);
@@ -2753,16 +2992,22 @@ unsafe extern "system" fn thumb_wndproc(
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             } else if wparam.0 == THUMB_TIMER_ID {
-                let expired = THUMB_STATE.with(|cell| {
-                    cell.borrow().as_ref().map_or(false, |s| {
-                        s.visible
+                let (expired, visible) = THUMB_STATE.with(|cell| {
+                    cell.borrow().as_ref().map_or((false, false), |s| {
+                        let exp = s.visible
                             && !s.hovered
                             && !s.confirm_delete
-                            && s.shown_at.elapsed().as_millis() as u32 >= s.timeout_ms
+                            && s.shown_at.elapsed().as_millis() as u32 >= s.timeout_ms;
+                        (exp, s.visible)
                     })
                 });
                 if expired {
                     hide_thumbnail();
+                } else if visible {
+                    // Smoothly update bottom countdown strip
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
             }
             LRESULT(0)
@@ -2801,7 +3046,19 @@ impl RecordingPillState {
                 let rem = secs % 60;
                 let pulse = 0.55 + 0.45 * (self.pulse_phase).sin().abs();
 
-                // Pulsing red recording dot
+                // Breathing outer red halo + pulsing solid recording dot
+                let halo_r = 6.5 + 3.5 * (self.pulse_phase).sin().abs();
+                let halo_col = tokens.danger.with_alpha(0.32 * (1.0 - (halo_r - 6.5) / 4.0));
+                if let Ok(hb) = rt.CreateSolidColorBrush(&to_d2d_color(halo_col), None) {
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: 22.0, y: h * 0.5 },
+                            radiusX: halo_r,
+                            radiusY: halo_r,
+                        },
+                        &hb,
+                    );
+                }
                 let dot_col = tokens.danger.with_alpha(pulse);
                 if let Ok(db) = rt.CreateSolidColorBrush(&to_d2d_color(dot_col), None) {
                     rt.FillEllipse(
@@ -3032,20 +3289,40 @@ unsafe extern "system" fn rec_pill_wndproc(
         }
         WM_TIMER => {
             if wparam.0 == REC_TICK_TIMER_ID {
-                let should_hide = REC_STATE.with(|cell| {
+                let (should_hide, slide_pos) = REC_STATE.with(|cell| {
                     let mut b = cell.borrow_mut();
                     let Some(s) = b.as_mut() else {
-                        return false;
+                        return (false, None);
                     };
+                    let mut pos = None;
+                    if s.enter_t < 1.0 {
+                        s.enter_t = (s.enter_t + 0.14).min(1.0);
+                        let ease = 1.0 - (1.0 - s.enter_t).powi(3);
+                        let offset = ((1.0 - ease) * dip_to_px(22, s.dpi) as f32).round() as i32;
+                        pos = Some((s.target_left_px, s.target_top_px - offset));
+                    }
                     if s.recorder.is_some() {
-                        s.pulse_phase += 0.16;
-                        return false;
+                        s.pulse_phase += 0.14;
+                        return (false, pos);
                     }
                     if let Some(done_at) = s.finished_at {
-                        return done_at.elapsed().as_secs() >= 7;
+                        return (done_at.elapsed().as_secs() >= 7, pos);
                     }
-                    false
+                    (false, pos)
                 });
+                if let Some((lx, ty)) = slide_pos {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            lx,
+                            ty,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                }
                 if should_hide {
                     hide_rec_pill();
                 } else {

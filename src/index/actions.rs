@@ -122,20 +122,20 @@ pub const SYSTEM_ACTIONS: &[SystemActionDef] = &[
     SystemActionDef {
         kind: SystemActionKind::ScreenshotSelection,
         title: "Screenshot Selection or Window",
-        subtitle: "HazelDeck · Capture region or press Space for window (Ctrl+Shift+4)",
+        subtitle: "HazelDeck · Capture region or press Space for window (Win+Shift+4)",
         keywords: "screenshot snip capture region area window macos",
     },
     SystemActionDef {
         kind: SystemActionKind::ScreenshotFull,
         title: "Screenshot Entire Screen",
-        subtitle: "HazelDeck · Instant full-screen capture (Ctrl+Shift+3)",
+        subtitle: "HazelDeck · Instant full-screen capture (Win+Shift+3)",
         keywords: "screenshot full screen capture desktop printscreen",
     },
     SystemActionDef {
         kind: SystemActionKind::ScreenshotToolbar,
-        title: "Screenshot Toolbar",
-        subtitle: "HazelDeck · Open interactive capture & timer bar (Ctrl+Shift+5)",
-        keywords: "screenshot toolbar options timer capture panel",
+        title: "Screenshot & Record Toolbar",
+        subtitle: "HazelDeck · Open interactive capture, record & timer bar (Win+Shift+5)",
+        keywords: "screenshot toolbar record video options timer capture panel",
     },
 ];
 

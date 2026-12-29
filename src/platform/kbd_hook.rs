@@ -235,6 +235,29 @@ unsafe extern "system" fn low_level_kbd_proc(
             return LRESULT(1);
         }
 
+        // macOS-style Screenshot & Screen Recording shortcuts: Win+Shift+3 / 4 / 5
+        if win_down
+            && is_keydown
+            && is_key_down(VK_SHIFT.0)
+            && !is_key_down(VK_CONTROL.0)
+            && !is_key_down(VK_MENU.0)
+            && matches!(vk, 0x33 | 0x34 | 0x35)
+        {
+            WIN_COMBO_USED.store(true, Ordering::Release);
+            suppress_stock_start_menu();
+            let action = match vk {
+                0x33 => UiAction::TakeScreenshotFull,
+                0x34 => UiAction::TakeScreenshotRegion,
+                _ => UiAction::ToggleScreenshotToolbar,
+            };
+            KBD_BUS.with(|cell| {
+                if let Some(bus) = cell.borrow().as_ref() {
+                    bus.emit(ShellEvent::Ui(action));
+                }
+            });
+            return LRESULT(1);
+        }
+
         // Redirect bare Win+S (Windows Search) and Win+C (Windows Copilot/Search) to
         // HazelDeck Spotlight Search while preserving Win+Shift+S (Snipping Tool) and Win+Ctrl+C.
         if win_down
