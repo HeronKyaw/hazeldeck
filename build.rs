@@ -103,10 +103,13 @@ fn find_rc_exe() -> Option<PathBuf> {
         }
     }
 
-    let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
-        Ok("aarch64") => "arm64",
-        Ok("x86") => "x86",
-        _ => "x64",
+    // Always run the host architecture's rc.exe (compiled .res files are architecture-neutral).
+    let host_arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else if cfg!(target_arch = "x86") {
+        "x86"
+    } else {
+        "x64"
     };
 
     let kits_bin = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
@@ -119,7 +122,7 @@ fn find_rc_exe() -> Option<PathBuf> {
         versions.sort();
         versions.reverse();
         for ver_dir in versions {
-            let candidate = ver_dir.join(arch).join("rc.exe");
+            let candidate = ver_dir.join(host_arch).join("rc.exe");
             if candidate.is_file() {
                 return Some(candidate);
             }

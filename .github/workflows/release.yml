@@ -51,6 +51,11 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Configure MSVC ARM64 cross-compilation environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64_arm64
+
       - name: Build release binary (ARM64)
         run: cargo build --release --locked --target aarch64-pc-windows-msvc
 
