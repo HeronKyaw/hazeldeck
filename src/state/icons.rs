@@ -474,12 +474,13 @@ fn hbitmap_to_premultiplied_bgra(hbmp: HBITMAP, app_key: &str, dpi_bucket: u32) 
             }
         }
 
+        let (tw, th, tbgra) = trim_transparent_icon_margin(w, h, bgra);
         Some(IconData {
             app_key: app_key.to_string(),
             dpi_bucket,
-            width: w,
-            height: h,
-            bgra,
+            width: tw,
+            height: th,
+            bgra: tbgra,
         })
     }
 }
@@ -561,12 +562,13 @@ fn hicon_to_premultiplied_bgra(hicon: HICON, app_key: &str, dpi_bucket: u32) -> 
                             px[2] = ((px[2] as u16 * a) / 255) as u8;
                         }
                     }
+                    let (tw, th, tbgra) = trim_transparent_icon_margin(w, h, bgra);
                     Some(IconData {
                         app_key: app_key.to_string(),
                         dpi_bucket,
-                        width: w,
-                        height: h,
-                        bgra,
+                        width: tw,
+                        height: th,
+                        bgra: tbgra,
                     })
                 } else {
                     None
@@ -586,6 +588,72 @@ fn hicon_to_premultiplied_bgra(hicon: HICON, app_key: &str, dpi_bucket: u32) -> 
         }
         result
     }
+}
+
+/// Crops excess uniform transparent padding around square icons (such as macOS-style squircle
+/// `.ico`/`.png` artwork that ships with a ~10% outer shadow margin) so they fill their Dock
+/// tile crisply at full size without looking shrunken inside a second box.
+fn trim_transparent_icon_margin(w: u32, h: u32, bgra: Vec<u8>) -> (u32, u32, Vec<u8>) {
+    if w < 16 || h < 16 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return (w, h, bgra);
+    }
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+
+    for y in 0..h {
+        let row_off = (y as usize) * (w as usize) * 4;
+        for x in 0..w {
+            let a = bgra[row_off + (x as usize) * 4 + 3];
+            if a >= 18 {
+                if x < min_x {
+                    min_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+        }
+    }
+
+    if min_x > max_x || min_y > max_y {
+        return (w, h, bgra);
+    }
+
+    let content_w = max_x - min_x + 1;
+    let content_h = max_y - min_y + 1;
+    let max_dim = content_w.max(content_h);
+
+    // Only trim if there is meaningful transparent padding (> 6% of image size)
+    let margin_x = w.saturating_sub(max_dim);
+    let margin_y = h.saturating_sub(max_dim);
+    if margin_x.min(margin_y) < (w.min(h) / 16).max(2) {
+        return (w, h, bgra);
+    }
+
+    // Center a square crop around the opaque content with a 1px anti-alias rim
+    let side = (max_dim + 2).min(w).min(h);
+    let cx = (min_x + max_x) / 2;
+    let cy = (min_y + max_y) / 2;
+    let x0 = cx.saturating_sub(side / 2).min(w - side);
+    let y0 = cy.saturating_sub(side / 2).min(h - side);
+
+    let mut out = vec![0u8; (side as usize) * (side as usize) * 4];
+    let src_stride = (w as usize) * 4;
+    let dst_stride = (side as usize) * 4;
+    for row in 0..side as usize {
+        let s = (y0 as usize + row) * src_stride + (x0 as usize) * 4;
+        let d = row * dst_stride;
+        out[d..d + dst_stride].copy_from_slice(&bgra[s..s + dst_stride]);
+    }
+    (side, side, out)
 }
 
 /// Loads the embedded multi-resolution HazelDeck icon (resource ID 1) directly from the executable.

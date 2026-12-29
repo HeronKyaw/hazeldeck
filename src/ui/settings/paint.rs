@@ -178,7 +178,8 @@ pub(super) fn paint_settings(hwnd: HWND) {
                 Some(tokens.kbd_border),
             );
             if let Some(sb) = ts.as_ref() {
-                let v: Vec<u16> = "v0.1".encode_utf16().collect();
+                let ver_str = format!("v{}", env!("CARGO_PKG_VERSION"));
+                let v: Vec<u16> = ver_str.encode_utf16().collect();
                 rt.DrawText(
                     &v,
                     &st.badge_fmt,

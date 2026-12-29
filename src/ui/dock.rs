@@ -209,13 +209,14 @@ struct IconStyleInfo {
 }
 
 /// Detects whether a decoded BGRA icon is already a full-bleed opaque tile (e.g. Store/UWP
-/// squircle) by sampling all four corner regions at a 12% inset.
+/// or macOS-style squircle) by sampling all four corner regions at a 20% inset (inside the
+/// rounded corner radius).
 fn is_icon_full_bleed(w: u32, h: u32, bgra: &[u8]) -> bool {
     if w < 8 || h < 8 || bgra.len() < (w * h * 4) as usize {
         return false;
     }
-    let ix = ((w as f32) * 0.12).round() as u32;
-    let iy = ((h as f32) * 0.12).round() as u32;
+    let ix = ((w as f32) * 0.20).round() as u32;
+    let iy = ((h as f32) * 0.20).round() as u32;
     let corners = [
         (ix, iy),
         (w.saturating_sub(1 + ix), iy),
@@ -3449,20 +3450,26 @@ fn paint_dock(hwnd: HWND) {
                     .min(tile_rect.bottom - tile_rect.top)
                     .max(1.0);
 
-                // Always draw the filled Adaptive Tinted squircle behind every dock icon
-                paint_adaptive_squircle(
-                    &rt,
-                    tile_rect,
-                    style_info.accent,
-                    scale,
-                    hover_a,
-                    item_opacity,
-                    tokens.is_dark,
-                );
+                // Draw the Adaptive Tinted squircle behind standard/transparent icons;
+                // full-bleed squircle icons (like HazelDeck's own app icon) already provide
+                // their own rounded tile surface, so render them edge-to-edge without double boxing.
+                let use_full_bleed =
+                    !item.is_folder && style_info.full_bleed && inst.bitmaps.contains_key(&item.app_key);
+                if !use_full_bleed {
+                    paint_adaptive_squircle(
+                        &rt,
+                        tile_rect,
+                        style_info.accent,
+                        scale,
+                        hover_a,
+                        item_opacity,
+                        tokens.is_dark,
+                    );
+                }
 
-                // Seat the icon inside the filled squircle (tighter inset if already full-bleed)
-                let icon_pad = if style_info.full_bleed {
-                    (tile_sz * 0.05).max(1.5)
+                // Seat the icon inside the filled squircle (or edge-to-edge if already full-bleed)
+                let icon_pad = if use_full_bleed {
+                    0.0
                 } else {
                     (tile_sz * 0.15).max(4.0)
                 };
