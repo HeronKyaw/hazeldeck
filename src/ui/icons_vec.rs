@@ -2,13 +2,18 @@
 
 use std::f32::consts::PI;
 
-use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D1_FILL_MODE_ALTERNATE, D2D_POINT_2F, D2D_RECT_F,
+};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
 };
 
-/// Draws the custom HazelDeck emblem (stylized hazelnut crown above a floating dock pill)
-/// centered at `(cx, cy)` — crisp at 12–16 DIP in the Top Bar.
+/// Draws the custom HazelDeck emblem (twin hazelnut leaves, pointed hazelnut with
+/// wavy cupule seam cutout, and pixel-snapped dock platform) centered at `(cx, cy)`.
+/// Mirrors `assets/hazeldeck-topbar.svg` on a 24×24 coordinate grid using Direct2D Bézier
+/// path geometry with physical-pixel snapping so edges stay razor-sharp at 100%–200% DPI.
 pub unsafe fn draw_hazeldeck_logo(
     rt: &ID2D1HwndRenderTarget,
     brush: &ID2D1SolidColorBrush,
@@ -16,66 +21,193 @@ pub unsafe fn draw_hazeldeck_logo(
     cy: f32,
     size: f32,
 ) {
-    let s = size.max(10.0);
-    // 1. Stylized hazelnut body (slightly flattened ellipse with pointed crown cap)
-    let nut_cy = cy - s * 0.10;
-    let nut_rx = s * 0.34;
-    let nut_ry = s * 0.29;
-    let nut = D2D1_ELLIPSE {
-        point: D2D_POINT_2F { x: cx, y: nut_cy },
-        radiusX: nut_rx,
-        radiusY: nut_ry,
-    };
+    let mut dpi_x = 96.0_f32;
+    let mut dpi_y = 96.0_f32;
     unsafe {
-        rt.FillEllipse(&nut, brush);
+        rt.GetDpi(&mut dpi_x, &mut dpi_y);
     }
+    let px_scale_x = (dpi_x / 96.0).max(1.0);
+    let px_scale_y = (dpi_y / 96.0).max(1.0);
+    let snap_x = |v: f32| (v * px_scale_x).round() / px_scale_x;
+    let snap_y = |v: f32| (v * px_scale_y).round() / px_scale_y;
 
-    // Small crown tip at the very top of the hazelnut
-    let tip = D2D1_ELLIPSE {
-        point: D2D_POINT_2F {
-            x: cx,
-            y: nut_cy - nut_ry * 0.88,
-        },
-        radiusX: s * 0.11,
-        radiusY: s * 0.12,
+    let s = snap_y(size.max(12.0));
+    let scale = s / 24.0;
+    let ox = snap_x(cx - s * 0.5);
+    let oy = snap_y(cy - s * 0.5);
+    let phys_size = s * px_scale_y;
+
+    let pt = |x: f32, y: f32| D2D_POINT_2F {
+        x: ox + x * scale,
+        y: oy + y * scale,
     };
-    unsafe {
-        rt.FillEllipse(&tip, brush);
-    }
 
-    // Subtle twin side leaf tips flanking the hazelnut
-    let leaf_y = nut_cy - nut_ry * 0.18;
-    let leaf_dx = nut_rx * 1.12;
-    for dir in [-1.0_f32, 1.0_f32] {
-        let leaf = D2D1_ELLIPSE {
-            point: D2D_POINT_2F {
-                x: cx + dir * leaf_dx,
-                y: leaf_y,
-            },
-            radiusX: s * 0.13,
-            radiusY: s * 0.08,
+    let Ok(factory) = (unsafe { rt.GetFactory() }) else {
+        return;
+    };
+    let Ok(geom) = (unsafe { factory.CreatePathGeometry() }) else {
+        return;
+    };
+    let Ok(sink) = (unsafe { geom.Open() }) else {
+        return;
+    };
+
+    unsafe {
+        sink.SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+
+        let bez = |x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32| D2D1_BEZIER_SEGMENT {
+            point1: pt(x1, y1),
+            point2: pt(x2, y2),
+            point3: pt(x3, y3),
         };
-        unsafe {
-            rt.FillEllipse(&leaf, brush);
-        }
-    }
 
-    // 2. Signature floating dock pill underneath the hazelnut
-    let dock_w = s * 0.88;
-    let dock_h = (s * 0.20).max(2.0);
-    let dock_top = cy + s * 0.28;
-    let dock_rr = D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F {
-            left: cx - dock_w * 0.5,
-            top: dock_top,
-            right: cx + dock_w * 0.5,
-            bottom: dock_top + dock_h,
-        },
-        radiusX: dock_h * 0.5,
-        radiusY: dock_h * 0.5,
-    };
-    unsafe {
-        rt.FillRoundedRectangle(&dock_rr, brush);
+        // 1. Right hazelnut leaf (bold silhouette with crisp separation from nut)
+        sink.BeginFigure(pt(11.2, 4.6), D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddBezier(&bez(12.6, 2.1, 16.0, 1.0, 19.4, 1.5));
+        sink.AddBezier(&bez(20.4, 4.8, 20.1, 8.1, 18.7, 10.2));
+        sink.AddBezier(&bez(17.6, 7.4, 15.0, 5.3, 12.4, 4.4));
+        sink.AddBezier(&bez(11.9, 4.2, 11.5, 4.3, 11.2, 4.6));
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+
+        // 2. Left hazelnut leaf (bold companion leaf with crisp separation)
+        sink.BeginFigure(pt(9.5, 5.1), D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddBezier(&bez(8.1, 3.7, 6.2, 3.2, 4.4, 3.6));
+        sink.AddBezier(&bez(3.9, 6.1, 4.4, 8.6, 5.5, 10.5));
+        sink.AddBezier(&bez(6.3, 8.1, 7.7, 6.4, 9.5, 5.1));
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+
+        // 3. Hazelnut upper body
+        sink.BeginFigure(pt(12.0, 5.5), D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddBezier(&bez(12.8, 5.5, 13.7, 6.5, 15.1, 7.3));
+        sink.AddBezier(&bez(17.6, 8.8, 19.0, 10.8, 19.0, 13.0));
+        sink.AddBezier(&bez(19.0, 13.9, 18.7, 14.8, 18.1, 15.5));
+        sink.AddBezier(&bez(17.1, 14.8, 16.1, 15.1, 15.2, 15.1));
+        sink.AddBezier(&bez(14.1, 15.1, 13.3, 13.9, 12.0, 13.9));
+        sink.AddBezier(&bez(10.7, 13.9, 9.9, 15.1, 8.8, 15.1));
+        sink.AddBezier(&bez(7.9, 15.1, 6.9, 14.8, 5.9, 15.5));
+        sink.AddBezier(&bez(5.3, 14.8, 5.0, 13.9, 5.0, 13.0));
+        sink.AddBezier(&bez(5.0, 10.8, 6.4, 8.8, 8.9, 7.3));
+        sink.AddBezier(&bez(10.3, 6.5, 11.2, 5.5, 12.0, 5.5));
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+
+        // 4. Hazelnut lower cupule base (separated by crisp wavy negative-space seam)
+        sink.BeginFigure(pt(7.1, 16.5), D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddBezier(&bez(7.9, 16.0, 8.5, 16.3, 9.3, 16.3));
+        sink.AddBezier(&bez(10.3, 16.3, 11.0, 15.3, 12.0, 15.3));
+        sink.AddBezier(&bez(13.0, 15.3, 13.7, 16.3, 14.7, 16.3));
+        sink.AddBezier(&bez(15.5, 16.3, 16.1, 16.0, 16.9, 16.5));
+        sink.AddBezier(&bez(15.6, 17.7, 14.0, 18.2, 12.0, 18.2));
+        sink.AddBezier(&bez(10.0, 18.2, 8.4, 17.7, 7.1, 16.5));
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+
+        // 5. Pixel-snapped dock platform pill (clean 2px solid pill below 20 physical px;
+        //    crisp 3-dot cutout pill at >= 20 physical px for HiDPI / Settings header)
+        let with_dots = phys_size >= 19.5;
+        let dock_top = snap_y(oy + 19.5 * scale);
+        let dock_h_px = if with_dots {
+            (3.6 * scale * px_scale_y).round().max(3.0)
+        } else {
+            (3.0 * scale * px_scale_y).round().max(2.0)
+        };
+        let dock_h = dock_h_px / px_scale_y;
+        let dock_bot = dock_top + dock_h;
+        let dock_left = snap_x(ox + 2.5 * scale);
+        let dock_right = snap_x(ox + 21.5 * scale);
+        let r = dock_h * 0.5;
+        let k = r * 0.552_284_8;
+
+        let p = |x: f32, y: f32| D2D_POINT_2F { x, y };
+        let b = |x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32| D2D1_BEZIER_SEGMENT {
+            point1: p(x1, y1),
+            point2: p(x2, y2),
+            point3: p(x3, y3),
+        };
+
+        sink.BeginFigure(p(dock_left + r, dock_top), D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLine(p(dock_right - r, dock_top));
+        sink.AddBezier(&b(
+            dock_right - r + k,
+            dock_top,
+            dock_right,
+            dock_top + r - k,
+            dock_right,
+            dock_top + r,
+        ));
+        sink.AddBezier(&b(
+            dock_right,
+            dock_bot - r + k,
+            dock_right - r + k,
+            dock_bot,
+            dock_right - r,
+            dock_bot,
+        ));
+        sink.AddLine(p(dock_left + r, dock_bot));
+        sink.AddBezier(&b(
+            dock_left + r - k,
+            dock_bot,
+            dock_left,
+            dock_bot - r + k,
+            dock_left,
+            dock_top + r,
+        ));
+        sink.AddBezier(&b(
+            dock_left,
+            dock_top + r - k,
+            dock_left + r - k,
+            dock_top,
+            dock_left + r,
+            dock_top,
+        ));
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+
+        if with_dots {
+            let dot_cy = (dock_top + dock_bot) * 0.5;
+            let dot_r = (dock_h * 0.24).max(0.65 / px_scale_y);
+            let dk = dot_r * 0.552_284_8;
+            let dot_step = (3.4 * scale * px_scale_x).round() / px_scale_x;
+            let mid_x = (dock_left + dock_right) * 0.5;
+            for offset in [-dot_step, 0.0, dot_step] {
+                let dx = mid_x + offset;
+                sink.BeginFigure(p(dx, dot_cy - dot_r), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddBezier(&b(
+                    dx + dk,
+                    dot_cy - dot_r,
+                    dx + dot_r,
+                    dot_cy - dk,
+                    dx + dot_r,
+                    dot_cy,
+                ));
+                sink.AddBezier(&b(
+                    dx + dot_r,
+                    dot_cy + dk,
+                    dx + dk,
+                    dot_cy + dot_r,
+                    dx,
+                    dot_cy + dot_r,
+                ));
+                sink.AddBezier(&b(
+                    dx - dk,
+                    dot_cy + dot_r,
+                    dx - dot_r,
+                    dot_cy + dk,
+                    dx - dot_r,
+                    dot_cy,
+                ));
+                sink.AddBezier(&b(
+                    dx - dot_r,
+                    dot_cy - dk,
+                    dx - dk,
+                    dot_cy - dot_r,
+                    dx,
+                    dot_cy - dot_r,
+                ));
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            }
+        }
+
+        if sink.Close().is_ok() {
+            rt.FillGeometry(&geom, brush, None);
+        }
     }
 }
 
@@ -341,18 +473,132 @@ pub unsafe fn draw_vpn_icon(
     }
 }
 
-/// Draws a crisp Battery vector icon with proportional charge fill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryPowerState {
+    Battery,
+    Charging,
+    PluggedNotCharging,
+}
+
+/// Draws a crisp macOS-style lightning bolt centered at `(cx, cy)`.
+pub unsafe fn draw_lightning_bolt(
+    rt: &ID2D1HwndRenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    cutout_brush: Option<&ID2D1SolidColorBrush>,
+    cx: f32,
+    cy: f32,
+    height: f32,
+) {
+    let Ok(factory) = (unsafe { rt.GetFactory() }) else {
+        return;
+    };
+    let Ok(geom) = (unsafe { factory.CreatePathGeometry() }) else {
+        return;
+    };
+    let Ok(sink) = (unsafe { geom.Open() }) else {
+        return;
+    };
+    let h = height.max(6.0);
+    let w = h * 0.62;
+    let pt = |nx: f32, ny: f32| D2D_POINT_2F {
+        x: cx + nx * w * 0.5,
+        y: cy + ny * h * 0.5,
+    };
+    unsafe {
+        sink.BeginFigure(pt(0.22, -1.0), D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLine(pt(-0.92, 0.14));
+        sink.AddLine(pt(-0.08, 0.14));
+        sink.AddLine(pt(-0.26, 1.0));
+        sink.AddLine(pt(0.92, -0.14));
+        sink.AddLine(pt(0.08, -0.14));
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        let _ = sink.Close();
+        if let Some(cb) = cutout_brush {
+            rt.DrawGeometry(&geom, cb, 2.0, None);
+        }
+        rt.FillGeometry(&geom, brush, None);
+    }
+}
+
+/// Draws a crisp macOS-style miniature AC plug (prongs + head + cord) centered at `(cx, cy)`.
+pub unsafe fn draw_ac_plug(
+    rt: &ID2D1HwndRenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    cutout_brush: Option<&ID2D1SolidColorBrush>,
+    cx: f32,
+    cy: f32,
+    height: f32,
+) {
+    let h = height.max(6.0);
+    let prong_h = h * 0.28;
+    let prong_dx = h * 0.16;
+    let head_w = h * 0.58;
+    let head_h = h * 0.36;
+    let head_top = cy - h * 0.16;
+    let head = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: cx - head_w * 0.5,
+            top: head_top,
+            right: cx + head_w * 0.5,
+            bottom: head_top + head_h,
+        },
+        radiusX: head_h * 0.35,
+        radiusY: head_h * 0.35,
+    };
+    let p1_top = D2D_POINT_2F {
+        x: cx - prong_dx,
+        y: head_top - prong_h,
+    };
+    let p1_bot = D2D_POINT_2F {
+        x: cx - prong_dx,
+        y: head_top + 0.5,
+    };
+    let p2_top = D2D_POINT_2F {
+        x: cx + prong_dx,
+        y: head_top - prong_h,
+    };
+    let p2_bot = D2D_POINT_2F {
+        x: cx + prong_dx,
+        y: head_top + 0.5,
+    };
+    let cord_top = D2D_POINT_2F {
+        x: cx,
+        y: head_top + head_h - 0.4,
+    };
+    let cord_bot = D2D_POINT_2F {
+        x: cx,
+        y: cy + h * 0.48,
+    };
+    unsafe {
+        if let Some(cb) = cutout_brush {
+            rt.DrawLine(p1_top, p1_bot, cb, 2.6, None);
+            rt.DrawLine(p2_top, p2_bot, cb, 2.6, None);
+            rt.DrawLine(cord_top, cord_bot, cb, 2.6, None);
+            rt.DrawRoundedRectangle(&head, cb, 2.0, None);
+        }
+        rt.DrawLine(p1_top, p1_bot, brush, 1.25, None);
+        rt.DrawLine(p2_top, p2_bot, brush, 1.25, None);
+        rt.DrawLine(cord_top, cord_bot, brush, 1.25, None);
+        rt.FillRoundedRectangle(&head, brush);
+    }
+}
+
+/// Draws a crisp macOS-style Battery vector icon with proportional charge fill and power overlay.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn draw_battery_icon(
     rt: &ID2D1HwndRenderTarget,
     outline_brush: &ID2D1SolidColorBrush,
     fill_brush: &ID2D1SolidColorBrush,
+    glyph_brush: &ID2D1SolidColorBrush,
+    cutout_brush: Option<&ID2D1SolidColorBrush>,
     left: f32,
     cy: f32,
     width: f32,
     height: f32,
     percent: u8,
+    power: BatteryPowerState,
 ) {
-    let body_w = width - 3.0;
+    let body_w = width - 2.8;
     let top = cy - height * 0.5;
     let bottom = cy + height * 0.5;
     let body = D2D1_ROUNDED_RECT {
@@ -362,36 +608,46 @@ pub unsafe fn draw_battery_icon(
             right: left + body_w,
             bottom,
         },
-        radiusX: 2.8,
-        radiusY: 2.8,
+        radiusX: 3.0,
+        radiusY: 3.0,
     };
     let nub = D2D1_ROUNDED_RECT {
         rect: D2D_RECT_F {
             left: left + body_w + 1.0,
-            top: cy - height * 0.22,
+            top: cy - height * 0.21,
             right: left + width,
-            bottom: cy + height * 0.22,
+            bottom: cy + height * 0.21,
         },
-        radiusX: 1.0,
-        radiusY: 1.0,
+        radiusX: 0.9,
+        radiusY: 0.9,
     };
     let frac = (percent.min(100) as f32) / 100.0;
-    let inner_w = ((body_w - 4.0) * frac).max(0.0);
+    let inner_w = ((body_w - 3.6) * frac).max(0.0);
     unsafe {
-        rt.DrawRoundedRectangle(&body, outline_brush, 1.2, None);
+        rt.DrawRoundedRectangle(&body, outline_brush, 1.15, None);
         rt.FillRoundedRectangle(&nub, outline_brush);
         if inner_w > 0.5 {
             let fill = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
-                    left: left + 2.0,
-                    top: top + 2.0,
-                    right: left + 2.0 + inner_w,
-                    bottom: bottom - 2.0,
+                    left: left + 1.8,
+                    top: top + 1.8,
+                    right: left + 1.8 + inner_w,
+                    bottom: bottom - 1.8,
                 },
                 radiusX: 1.5,
                 radiusY: 1.5,
             };
             rt.FillRoundedRectangle(&fill, fill_brush);
+        }
+        let body_cx = left + body_w * 0.5;
+        match power {
+            BatteryPowerState::Charging => {
+                draw_lightning_bolt(rt, glyph_brush, cutout_brush, body_cx, cy, height + 2.5);
+            }
+            BatteryPowerState::PluggedNotCharging => {
+                draw_ac_plug(rt, glyph_brush, cutout_brush, body_cx, cy, height + 1.5);
+            }
+            BatteryPowerState::Battery => {}
         }
     }
 }

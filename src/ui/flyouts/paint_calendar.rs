@@ -4,7 +4,7 @@ pub(super) unsafe fn paint_calendar(rt: &ID2D1HwndRenderTarget, st: &mut FlyoutS
     // Recompute hover live as hit rects are pushed so dynamic controls (e.g. the
     // "Today" pill appearing/disappearing) never shift hovered_hit onto another cell.
     st.hovered_hit = None;
-    let w = st.width_dip;
+    let w = CAL_PANEL_W_DIP as f32;
     let pal = unsafe { make_palette(rt, st.tokens) };
     let pad = 12.0;
 

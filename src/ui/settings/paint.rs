@@ -1,14 +1,19 @@
 use tracing::warn;
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
-use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_ROUNDED_RECT, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
+    ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 
 use crate::config::NotificationPosition;
+use crate::state::icons::decode_embedded_app_icon;
 
 use super::super::components::{
     ButtonTone, paint_button, paint_capsule_stepper, paint_card_group, paint_icon_badge,
@@ -21,9 +26,9 @@ use super::super::theme::{
     paint_ambient_glow, paint_badge_pill, paint_elevated_card, paint_glass_frame,
 };
 use super::model::{
-    ROW_H_DIP, SECTION_GAP_DIP, SECTION_HDR_H_DIP, SIDEBAR_GROUP_GAP, SIDEBAR_GROUP_HDR_H,
-    SIDEBAR_GROUPS_TOP, SIDEBAR_SEARCH_H, SIDEBAR_SEARCH_TOP, SIDEBAR_TAB_H, SIDEBAR_TAB_STEP,
-    SettingControl, SettingRow, SettingsTab, SidebarGroup, build_tab_sections,
+    ROW_H_DIP, ReadoutTone, SECTION_GAP_DIP, SECTION_HDR_H_DIP, SIDEBAR_GROUP_GAP,
+    SIDEBAR_GROUP_HDR_H, SIDEBAR_GROUPS_TOP, SIDEBAR_SEARCH_H, SIDEBAR_SEARCH_TOP, SIDEBAR_TAB_H,
+    SIDEBAR_TAB_STEP, SettingControl, SettingRow, SettingsTab, SidebarGroup, build_tab_sections,
     measure_sections_height, search_all_sections,
 };
 use super::tab_calendar::{paint_calendar_tab, tail_display};
@@ -48,6 +53,28 @@ pub(super) fn paint_settings(hwnd: HWND) {
         let Some(rt) = st.target.clone() else {
             return;
         };
+
+        if st.brand_icon.is_none() {
+            if let Some(icon) = decode_embedded_app_icon(64) {
+                let props = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                };
+                let size_u = D2D_SIZE_U {
+                    width: icon.width,
+                    height: icon.height,
+                };
+                let pitch = icon.width * 4;
+                st.brand_icon = unsafe {
+                    rt.CreateBitmap(size_u, Some(icon.bgra.as_ptr() as *const _), pitch, &props)
+                        .ok()
+                };
+            }
+        }
 
         st.hit_regions.clear();
         st.dropdown_hits.clear();
@@ -128,9 +155,23 @@ pub(super) fn paint_settings(hwnd: HWND) {
                 );
             }
 
-            // Sidebar Brand Header
-            if let Some(ab) = accent_b.as_ref() {
-                draw_hazeldeck_logo(&rt, ab, 26.0, 29.0, 17.0);
+            // Sidebar Brand Header (full-color app icon, independent of theme)
+            if let Some(bmp) = st.brand_icon.as_ref() {
+                let icon_rect = D2D_RECT_F {
+                    left: 12.0,
+                    top: 16.0,
+                    right: 38.0,
+                    bottom: 42.0,
+                };
+                rt.DrawBitmap(
+                    bmp,
+                    Some(&icon_rect),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            } else if let Some(ab) = accent_b.as_ref() {
+                draw_hazeldeck_logo(&rt, ab, 25.0, 29.0, 20.0);
             }
             if let Some(pb) = tp.as_ref() {
                 let brand: Vec<u16> = "HazelDeck".encode_utf16().collect();
@@ -967,6 +1008,7 @@ pub(super) fn paint_settings(hwnd: HWND) {
                 if err.code() == D2DERR_RECREATE_TARGET {
                     warn!("Settings D2D target lost; recreating immediately");
                     st.target = None;
+                    st.brand_icon = None;
                     let _ = InvalidateRect(hwnd, None, false);
                 }
             }
@@ -1315,10 +1357,7 @@ unsafe fn paint_setting_row(
                 );
             }
         }
-        SettingControl::Readout {
-            value,
-            highlight_warning,
-        } => {
+        SettingControl::Readout { value, tone } => {
             let pill_w = 186.0;
             let pill_h = 26.0;
             let pill_rect = D2D_RECT_F {
@@ -1327,26 +1366,36 @@ unsafe fn paint_setting_row(
                 right: content_r - 14.0,
                 bottom: row_y + (row_h + pill_h) * 0.5,
             };
-            let status_col = if *highlight_warning {
-                tokens.warning
-            } else {
-                tokens.success
+            let (icon_tint, fill_col, border_col, text_col) = match tone {
+                ReadoutTone::Neutral => (
+                    None,
+                    tokens.card_bg_elevated,
+                    tokens.card_border,
+                    tokens.text_secondary,
+                ),
+                ReadoutTone::Success => (
+                    Some(tokens.success),
+                    tokens.success_soft,
+                    tokens.success.with_alpha(0.45),
+                    tokens.success,
+                ),
+                ReadoutTone::Warning => (
+                    Some(tokens.warning),
+                    tokens.warning_soft,
+                    tokens.warning.with_alpha(0.45),
+                    tokens.warning,
+                ),
             };
-            let soft_col = if *highlight_warning {
-                tokens.warning_soft
-            } else {
-                tokens.success_soft
-            };
-            draw_row_header(row.icon, row.label, row.desc, pill_rect.left - 12.0, Some(status_col));
+            draw_row_header(row.icon, row.label, row.desc, pill_rect.left - 12.0, icon_tint);
             unsafe {
                 paint_badge_pill(
                     rt,
                     pill_rect,
                     RADIUS_CONTROL,
-                    soft_col,
-                    Some(status_col.with_alpha(0.45)),
+                    fill_col,
+                    Some(border_col),
                 );
-                if let Ok(sb) = rt.CreateSolidColorBrush(&to_d2d_color(status_col), None) {
+                if let Ok(sb) = rt.CreateSolidColorBrush(&to_d2d_color(text_col), None) {
                     let v_u16: Vec<u16> = value.encode_utf16().collect();
                     rt.DrawText(
                         &v_u16,
@@ -1356,6 +1405,135 @@ unsafe fn paint_setting_row(
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
+                }
+            }
+        }
+        SettingControl::Hotkey { get, .. } => {
+            let val = get(&st.config);
+            let is_recording = st.recording_hotkey == Some(row.key);
+            let all_bindings = super::model::all_hotkey_bindings(&st.config);
+            let conflict = crate::platform::hotkey::check_hotkey_conflict(
+                row.key,
+                &val,
+                &all_bindings,
+            );
+            let has_clear = !val.trim().is_empty() && !is_recording && row.key != "hotkeys.recovery";
+            let clear_w = if has_clear { 26.0 } else { 0.0 };
+            let clear_gap = if has_clear { 6.0 } else { 0.0 };
+            let pill_w = 172.0;
+            let pill_h = 30.0;
+            let pill_right = content_r - 14.0 - clear_w - clear_gap;
+            let pill_rect = D2D_RECT_F {
+                left: pill_right - pill_w,
+                top: row_y + (row_h - pill_h) * 0.5,
+                right: pill_right,
+                bottom: row_y + (row_h + pill_h) * 0.5,
+            };
+            let rec_act = HitAction::HotkeyRecord(row.key);
+            push_clipped_hit(
+                &mut st.hit_regions,
+                (pill_rect.left, pill_rect.top, pill_rect.right, pill_rect.bottom),
+                clip_top,
+                clip_bot,
+                rec_act,
+            );
+
+            let (desc_text, icon_tint) = if let Some(ref warn_msg) = conflict {
+                (warn_msg.as_str(), Some(tokens.warning))
+            } else {
+                (row.desc, if is_recording { Some(tokens.accent) } else { None })
+            };
+            draw_row_header(row.icon, row.label, desc_text, pill_rect.left - 12.0, icon_tint);
+
+            let (fill_col, border_col, text_col, label_txt) = if is_recording {
+                (
+                    tokens.accent.with_alpha(0.22),
+                    tokens.accent,
+                    tokens.accent,
+                    "Press shortcut… (Esc)".to_string(),
+                )
+            } else if conflict.is_some() {
+                (
+                    tokens.warning.with_alpha(0.16),
+                    tokens.warning,
+                    tokens.warning,
+                    val.clone(),
+                )
+            } else if val.trim().is_empty() {
+                (
+                    if hovered == Some(rec_act) {
+                        tokens.hover_fill
+                    } else {
+                        tokens.card_bg_elevated
+                    },
+                    tokens.card_border,
+                    tokens.text_secondary,
+                    "Unbound · Click to set".to_string(),
+                )
+            } else {
+                (
+                    if hovered == Some(rec_act) {
+                        tokens.hover_fill
+                    } else {
+                        tokens.card_bg_elevated
+                    },
+                    if hovered == Some(rec_act) {
+                        tokens.accent.with_alpha(0.65)
+                    } else {
+                        tokens.card_border
+                    },
+                    tokens.text_primary,
+                    val,
+                )
+            };
+            unsafe {
+                paint_badge_pill(rt, pill_rect, 7.0, fill_col, Some(border_col));
+                if let Ok(tb) = rt.CreateSolidColorBrush(&to_d2d_color(text_col), None) {
+                    let lbl_u16: Vec<u16> = label_txt.encode_utf16().collect();
+                    rt.DrawText(
+                        &lbl_u16,
+                        &st.badge_fmt,
+                        &pill_rect,
+                        &tb,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+
+            if has_clear {
+                let clr_rect = D2D_RECT_F {
+                    left: content_r - 14.0 - clear_w,
+                    top: pill_rect.top,
+                    right: content_r - 14.0,
+                    bottom: pill_rect.bottom,
+                };
+                let clr_act = HitAction::HotkeyClear(row.key);
+                push_clipped_hit(
+                    &mut st.hit_regions,
+                    (clr_rect.left, clr_rect.top, clr_rect.right, clr_rect.bottom),
+                    clip_top,
+                    clip_bot,
+                    clr_act,
+                );
+                let clr_bg = if hovered == Some(clr_act) {
+                    tokens.danger.with_alpha(0.22)
+                } else {
+                    tokens.card_bg_elevated
+                };
+                unsafe {
+                    paint_badge_pill(rt, clr_rect, 7.0, clr_bg, Some(tokens.card_border));
+                    if let Ok(cb) = rt.CreateSolidColorBrush(&to_d2d_color(tokens.text_secondary), None) {
+                        let x_u16: Vec<u16> = "×".encode_utf16().collect();
+                        rt.DrawText(
+                            &x_u16,
+                            &st.value_fmt,
+                            &clr_rect,
+                            &cb,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
                 }
             }
         }

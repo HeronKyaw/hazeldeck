@@ -653,7 +653,8 @@ unsafe extern "system" fn toast_wndproc(
                             id: removed.item.id,
                             primary_id: removed.item.primary_id,
                             app_name: removed.item.app_name,
-                            launch_url: removed.item.launch_url,
+                            launch_args: removed.item.launch_args,
+                            activation_type: removed.item.activation_type,
                         },
                     ))
                 };
@@ -1091,22 +1092,7 @@ fn find_toast_icon_key(
     app_name: &str,
     primary_id: &str,
 ) -> Option<String> {
-    let lower_app = app_name.to_ascii_lowercase();
-    let lower_id = primary_id.to_ascii_lowercase();
-    let compact_app = lower_app.replace([' ', '-', '_'], "");
-    for key in cache.keys() {
-        let stem = key.trim_end_matches(".exe").to_ascii_lowercase();
-        let compact_stem = stem.replace([' ', '-', '_'], "");
-        if (!compact_app.is_empty()
-            && (compact_stem == compact_app
-                || compact_app.contains(&compact_stem)
-                || compact_stem.contains(&compact_app)))
-            || (!stem.is_empty() && stem.len() >= 3 && lower_id.contains(&stem))
-        {
-            return Some(key.clone());
-        }
-    }
-    None
+    super::flyouts::find_notification_icon_key(cache, app_name, primary_id)
 }
 
 fn toast_category_icon(app_name: &str, title: &str, primary_id: &str) -> (char, ColorRgba) {
@@ -1137,6 +1123,8 @@ fn toast_category_icon(app_name: &str, title: &str, primary_id: &str) -> (char, 
         ('\u{E8D6}', rgb(0.18, 0.80, 0.44))
     } else if hay.contains("settings") || hay.contains("update") {
         ('\u{E713}', rgb(0.58, 0.62, 0.70))
+    } else if hay.contains("phone") {
+        ('\u{E8EA}', rgb(0.28, 0.66, 0.96))
     } else {
         ('\u{EA8F}', rgb(0.30, 0.62, 0.96))
     }

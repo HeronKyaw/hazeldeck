@@ -7,7 +7,7 @@ pub mod flyouts;
 pub mod folder_stack;
 pub mod hud;
 pub mod icons_vec;
-pub mod launcher;
+pub mod onboarding;
 pub mod overview;
 pub mod preview;
 pub mod projection;

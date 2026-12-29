@@ -94,11 +94,13 @@ fn media_hw_thread(
     let mut last_ddc_write: HashMap<String, Instant> = HashMap::new();
     // Trailing-edge coalesced brightness updates waiting for cooldown expiry: monitor_id -> (val, is_delta).
     let mut deferred_brightness: HashMap<String, (i16, bool)> = HashMap::new();
+    let mut last_mic_state: (bool, bool, Vec<String>) = (false, false, Vec::new());
 
     info!("media_hw service running");
 
     loop {
         let cooldown = Duration::from_millis(config.media_hw.ddc_cooldown_ms as u64);
+        let mic_tick = after(Duration::from_millis(2500));
         let flush_timer = if deferred_brightness.is_empty() {
             never()
         } else {
@@ -116,6 +118,15 @@ fn media_hw_thread(
         };
 
         select! {
+            recv(mic_tick) -> _ => {
+                if let Some(ctrl) = audio.as_ref() {
+                    let cur = ctrl.query_mic_privacy_state();
+                    if cur != last_mic_state {
+                        last_mic_state = cur;
+                        bus.emit(ShellEvent::AudioMixerChanged(ctrl.query_mixer_snapshot()));
+                    }
+                }
+            }
             recv(flush_timer) -> _ => {
                 let ready_ids: Vec<String> = deferred_brightness
                     .keys()
@@ -215,6 +226,24 @@ fn media_hw_thread(
                                         show_hud: false,
                                     }));
                                 }
+                                bus.emit(ShellEvent::AudioMixerChanged(
+                                    ctrl.query_mixer_snapshot(),
+                                ));
+                            }
+                        }
+                        HwCommand::SetDefaultAudioInput(device_id) => {
+                            if let Some(ctrl) = audio.as_ref() {
+                                let _ = ctrl.set_default_input(&device_id);
+                                last_mic_state = ctrl.query_mic_privacy_state();
+                                bus.emit(ShellEvent::AudioMixerChanged(
+                                    ctrl.query_mixer_snapshot(),
+                                ));
+                            }
+                        }
+                        HwCommand::ToggleMicMute => {
+                            if let Some(ctrl) = audio.as_ref() {
+                                let _ = ctrl.toggle_mic_mute();
+                                last_mic_state = ctrl.query_mic_privacy_state();
                                 bus.emit(ShellEvent::AudioMixerChanged(
                                     ctrl.query_mixer_snapshot(),
                                 ));

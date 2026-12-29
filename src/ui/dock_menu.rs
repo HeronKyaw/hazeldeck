@@ -14,8 +14,8 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_MENU,
-    VK_RETURN, VK_UP,
+    GetAsyncKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_END, VK_ESCAPE,
+    VK_HOME, VK_MENU, VK_RETURN, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -50,6 +50,7 @@ const MENU_SEP_H_DIP: f32 = 10.0;
 const MENU_PAD_DIP: f32 = 7.0;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
+#[allow(dead_code)]
 #[derive(Clone)]
 pub enum MenuAction {
     FocusWindow { hwnd: isize },
@@ -64,7 +65,7 @@ pub enum MenuAction {
     QuitAll { hwnds: Vec<isize> },
     ForceQuitAll { hwnds: Vec<isize> },
     OpenSettings,
-    ToggleLauncher,
+    ToggleSearch,
     ToggleDockAutoHide,
     ToggleDockSmartAutoHide,
     ToggleDockMagnification,
@@ -427,171 +428,6 @@ impl DockContextMenu {
         );
     }
 
-    /// Shows a macOS-style context menu for an App Launcher tile.
-    #[allow(clippy::too_many_arguments)]
-    pub fn show_launcher_app(
-        cursor_x_px: i32,
-        cursor_y_px: i32,
-        mon: &MonitorInfo,
-        app_label: &str,
-        app_key: &str,
-        exe_path: &str,
-        is_pinned: bool,
-        folders: &[String],
-        in_folder: Option<&str>,
-        tokens: FluentTokens,
-        backdrop: BackdropMode,
-    ) {
-        let mut entries = vec![
-            MenuEntry::Header(truncate_label(app_label, 24)),
-            MenuEntry::Item {
-                label: "Open".to_string(),
-                icon: Some('\u{E8A7}'),
-                checked: false,
-                destructive: false,
-                action: MenuAction::LaunchNew {
-                    exe_path: exe_path.to_string(),
-                },
-            },
-            MenuEntry::Item {
-                label: if is_pinned {
-                    "Remove from Dock".to_string()
-                } else {
-                    "Keep in Dock".to_string()
-                },
-                icon: Some(if is_pinned { '\u{E77A}' } else { '\u{E718}' }),
-                checked: false,
-                destructive: false,
-                action: MenuAction::TogglePin {
-                    app_key: app_key.to_string(),
-                    exe_path: exe_path.to_string(),
-                },
-            },
-        ];
-
-        entries.push(MenuEntry::Separator);
-        if let Some(fname) = in_folder {
-            entries.push(MenuEntry::Item {
-                label: format!("Remove from {}", truncate_label(fname, 14)),
-                icon: Some('\u{E894}'),
-                checked: false,
-                destructive: false,
-                action: MenuAction::EmitUi(UiAction::LauncherRemoveFromFolder {
-                    folder_name: fname.to_string(),
-                    app_key: app_key.to_string(),
-                }),
-            });
-        } else {
-            for fname in folders.iter().take(4) {
-                entries.push(MenuEntry::Item {
-                    label: format!("Move to {}", truncate_label(fname, 16)),
-                    icon: Some('\u{E8B7}'),
-                    checked: false,
-                    destructive: false,
-                    action: MenuAction::EmitUi(UiAction::LauncherAddToFolder {
-                        folder_name: fname.clone(),
-                        app_key: app_key.to_string(),
-                    }),
-                });
-            }
-            let next_num = folders.len() + 1;
-            entries.push(MenuEntry::Item {
-                label: "New Folder".to_string(),
-                icon: Some('\u{E8F4}'),
-                checked: false,
-                destructive: false,
-                action: MenuAction::EmitUi(UiAction::LauncherCreateFolder {
-                    name: format!("Folder {next_num}"),
-                    app_keys: vec![app_key.to_string()],
-                }),
-            });
-        }
-
-        if !exe_path.starts_with("steam://")
-            && !exe_path.to_ascii_lowercase().starts_with("shell:appsfolder\\")
-        {
-            entries.push(MenuEntry::Separator);
-            entries.push(MenuEntry::Item {
-                label: "Open File Location".to_string(),
-                icon: Some('\u{E8B7}'),
-                checked: false,
-                destructive: false,
-                action: MenuAction::ShowInExplorer {
-                    path: exe_path.to_string(),
-                },
-            });
-            entries.push(MenuEntry::Item {
-                label: "Run as Administrator".to_string(),
-                icon: Some('\u{EA18}'),
-                checked: false,
-                destructive: false,
-                action: MenuAction::LaunchAdmin {
-                    exe_path: exe_path.to_string(),
-                },
-            });
-        }
-
-        entries.push(MenuEntry::Separator);
-        entries.push(MenuEntry::Item {
-            label: "Hide from Launcher".to_string(),
-            icon: Some('\u{ED1A}'),
-            checked: false,
-            destructive: false,
-            action: MenuAction::EmitUi(UiAction::LauncherHideApp(app_key.to_string())),
-        });
-        entries.push(MenuEntry::Item {
-            label: "Uninstall…".to_string(),
-            icon: Some('\u{E74D}'),
-            checked: false,
-            destructive: true,
-            action: MenuAction::UninstallApp {
-                app_label: app_label.to_string(),
-                exe_path: exe_path.to_string(),
-            },
-        });
-
-        Self::show_entries(
-            cursor_x_px + dip_to_px(MENU_W_DIP / 2, mon.dpi),
-            cursor_y_px,
-            false,
-            mon,
-            entries,
-            tokens,
-            backdrop,
-        );
-    }
-
-    pub fn show_launcher_folder(
-        cursor_x_px: i32,
-        cursor_y_px: i32,
-        mon: &MonitorInfo,
-        folder_name: &str,
-        tokens: FluentTokens,
-        backdrop: BackdropMode,
-    ) {
-        let entries = vec![
-            MenuEntry::Header(truncate_label(folder_name, 24)),
-            MenuEntry::Item {
-                label: "Ungroup Folder".to_string(),
-                icon: Some('\u{E74D}'),
-                checked: false,
-                destructive: true,
-                action: MenuAction::EmitUi(UiAction::LauncherDeleteFolder(
-                    folder_name.to_string(),
-                )),
-            },
-        ];
-        Self::show_entries(
-            cursor_x_px + dip_to_px(MENU_W_DIP / 2, mon.dpi),
-            cursor_y_px,
-            false,
-            mon,
-            entries,
-            tokens,
-            backdrop,
-        );
-    }
-
     /// Shows a responsive context menu for a System Tray icon (Open, Native Windows Tray Menu,
     /// Show in Explorer, and Quit App).
     #[allow(clippy::too_many_arguments)]
@@ -924,7 +760,7 @@ fn execute_menu_action(act: MenuAction, bus: &EventBus) {
         },
         MenuAction::ForceQuitAll { hwnds } => force_quit_windows(&hwnds),
         MenuAction::OpenSettings => bus.emit(ShellEvent::Ui(UiAction::OpenSettings)),
-        MenuAction::ToggleLauncher => bus.emit(ShellEvent::Ui(UiAction::ToggleLauncher)),
+        MenuAction::ToggleSearch => bus.emit(ShellEvent::Ui(UiAction::ToggleSearch)),
         MenuAction::ToggleDockAutoHide => bus.emit(ShellEvent::Ui(UiAction::ToggleDockAutoHide)),
         MenuAction::ToggleDockSmartAutoHide => {
             bus.emit(ShellEvent::Ui(UiAction::ToggleDockSmartAutoHide))
@@ -940,7 +776,7 @@ fn execute_menu_action(act: MenuAction, bus: &EventBus) {
             });
         }
         MenuAction::QuitTrayApp { app_key } => {
-            crate::platform::tray::quit_tray_app(&app_key);
+            bus.emit(ShellEvent::Ui(UiAction::QuitTrayApp { app_key }));
         }
         MenuAction::SystemAction(kind) => execute_system_action(kind),
         MenuAction::RestartPc => {
@@ -1009,7 +845,7 @@ unsafe extern "system" fn dock_menu_wndproc(
                 DockContextMenu::hide();
                 return LRESULT(0);
             }
-            if vk == VK_RETURN.0 {
+            if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
                 let chosen = MENU_STATE.with(|cell| {
                     let borrow = cell.borrow();
                     let st = borrow.as_ref()?;
@@ -1025,7 +861,7 @@ unsafe extern "system" fn dock_menu_wndproc(
                 }
                 return LRESULT(0);
             }
-            if vk == VK_DOWN.0 || vk == VK_UP.0 {
+            if vk == VK_DOWN.0 || vk == VK_UP.0 || vk == VK_HOME.0 || vk == VK_END.0 {
                 MENU_STATE.with(|cell| {
                     if let Some(st) = cell.borrow_mut().as_mut() {
                         let item_indices: Vec<usize> = st
@@ -1040,15 +876,21 @@ unsafe extern "system" fn dock_menu_wndproc(
                         let cur_pos = st
                             .hovered_idx
                             .and_then(|h| item_indices.iter().position(|&i| i == h));
-                        let next_pos = match (cur_pos, vk == VK_DOWN.0) {
-                            (None, true) => 0,
-                            (None, false) => item_indices.len() - 1,
-                            (Some(p), true) => (p + 1) % item_indices.len(),
-                            (Some(p), false) => {
-                                if p == 0 {
-                                    item_indices.len() - 1
-                                } else {
-                                    p - 1
+                        let next_pos = if vk == VK_HOME.0 {
+                            0
+                        } else if vk == VK_END.0 {
+                            item_indices.len() - 1
+                        } else {
+                            match (cur_pos, vk == VK_DOWN.0) {
+                                (None, true) => 0,
+                                (None, false) => item_indices.len() - 1,
+                                (Some(p), true) => (p + 1) % item_indices.len(),
+                                (Some(p), false) => {
+                                    if p == 0 {
+                                        item_indices.len() - 1
+                                    } else {
+                                        p - 1
+                                    }
                                 }
                             }
                         };

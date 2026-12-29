@@ -10,17 +10,32 @@ theme_mode = "system"             # "system" | "light" | "dark"
 backdrop = "mica"                 # "mica" | "acrylic" | "solid"
 fullscreen_bypass = true          # Suppress overlays on monitors running fullscreen apps
 start_with_windows = false        # Register HKCU\Software\Microsoft\Windows\CurrentVersion\Run entry
+onboarding_completed = false      # Set true automatically after dismissing the Welcome Guide
+reduced_motion = "system"         # "system" (Windows Show animations) | "always" | "never"
 
 [hotkeys]
 recovery = "Ctrl+Alt+Shift+R"     # Panic restore taskbar & reset AppBars
 search = "Alt+Space"
-launcher = "Ctrl+Alt+Space"
 overview = "Ctrl+Alt+Tab"         # Window Overview (Mission Control)
 switcher_same_app = "Alt+Grave"
 screenshot_fullscreen = "Win+Shift+3"
 screenshot_region = "Win+Shift+4" # Drag selection or press Space for Window capture
 screenshot_toolbar = "Win+Shift+5" # Interactive screenshot, screen record & delay timer bar
-replace_win_key = true            # Solo Win key opens App Launcher instead of Start Menu (keeps Win+key shortcuts)
+snap_left = "Ctrl+Alt+Left"       # Snap active window Left Half (repeat cycles 2/3 -> 1/3)
+snap_right = "Ctrl+Alt+Right"     # Snap active window Right Half (repeat cycles 2/3 -> 1/3)
+snap_up = "Ctrl+Alt+Up"           # Maximize active window within work area
+snap_down = "Ctrl+Alt+Down"       # Snap active window to bottom half
+snap_center = "Ctrl+Alt+C"        # Center active window (repeat toggles Center Third)
+snap_top_left = "Ctrl+Alt+U"      # Snap active window to top-left quarter
+snap_top_right = "Ctrl+Alt+I"     # Snap active window to top-right quarter
+snap_bottom_left = "Ctrl+Alt+J"   # Snap active window to bottom-left quarter
+snap_bottom_right = "Ctrl+Alt+K"  # Snap active window to bottom-right quarter
+snap_restore = "Ctrl+Alt+Backspace"         # Restore window to its pre-snap position/size
+snap_next_monitor = "Ctrl+Alt+Shift+Right"  # Throw active window to the next monitor
+snap_prev_monitor = "Ctrl+Alt+Shift+Left"   # Throw active window to the previous monitor
+snap_gap_dip = 8                  # Gap in DIPs around snapped windows
+snap_drag_zones = true            # Snap dragged windows released at a screen edge or corner
+replace_win_key = true            # Solo Win key opens Spotlight Search instead of Start Menu (keeps Win+key shortcuts)
 
 [taskbar]
 # DEV GATE: Keep "auto_hide_dev_gate" until Phase 3+ stability sign-off.
@@ -73,7 +88,7 @@ debounce_ms = 25
 enable_math = true                # Inline math + unit & currency conversion (e.g. "10 km to mi", "50 usd to eur")
 enable_system_actions = true
 enable_uwp_apps = true
-enable_clipboard_history = true   # Type "cb" or "clip" in Spotlight to search recent clipboard text
+enable_clipboard_history = true   # Type "cb" or "clip" in Spotlight for text/image history (Ctrl+P to pin)
 enable_web_search = true          # Prefix with "g ", "yt ", "ddg ", "gh ", or direct URLs
 enable_shell_runner = true        # Prefix with "> " to run a PowerShell command
 
@@ -117,7 +132,6 @@ show_progress = true              # Thin Fluent progress strip under downloading
 [topbar]
 clock_format = "%a %b %d  %H:%M"
 show_system_menu = true
-show_launcher_button = false
 show_active_app = true
 show_window_title = false
 show_virtual_desktops = true      # Clickable & scrollable Windows Virtual Desktop pills
@@ -141,14 +155,6 @@ show_notifications = true
 center_clock = true
 right_items = ["media", "cpu", "ram", "net_speed", "weather", "search", "tray", "vpn", "wifi", "language", "battery", "control_center", "notifications"]
 
-[launcher]
-style = "fullscreen"              # "fullscreen" | "floating"
-columns = 6
-rows = 4
-icon_size_dip = 56
-hidden_apps = []
-folders = []
-
 [switcher]
 enabled = true
 icon_only = true
@@ -170,6 +176,9 @@ refresh_interval_minutes = 15
 # url = "https://calendar.google.com/calendar/ical/example/basic.ics"
 # color = "#3B82F6"
 # enabled = true
+
+[daily_log]
+default_working_hours = 8.0       # Target working hours per day (0.5..=24.0)
 
 [theme]
 preset = "hazel_deck"             # "hazel_deck" | "fluent_native" | "macos_floating_pill" | "linux_slim_bar" | "high_contrast_minimal"
@@ -196,4 +205,5 @@ thumbnail_timeout_ms = 5000
 include_cursor = false
 window_shadow = true              # Soft macOS drop shadow on single-window captures
 shadow_padding_px = 28
+record_system_audio = true        # Capture desktop audio via WASAPI loopback in MP4 recordings
 

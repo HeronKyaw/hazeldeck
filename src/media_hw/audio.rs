@@ -7,10 +7,11 @@ use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
 use windows::Win32::Media::Audio::{
-    AUDIO_VOLUME_NOTIFICATION_DATA, AudioSessionStateExpired, DEVICE_STATE, DEVICE_STATE_ACTIVE,
-    EDataFlow, ERole, IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
-    IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume, MMDeviceEnumerator,
-    eCommunications, eConsole, eMultimedia, eRender,
+    AUDIO_VOLUME_NOTIFICATION_DATA, AudioSessionStateActive, AudioSessionStateExpired,
+    DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioSessionControl2,
+    IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
+    IMMNotificationClient_Impl, ISimpleAudioVolume, MMDeviceEnumerator, eCapture, eCommunications,
+    eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
 use windows::Win32::System::Threading::{
@@ -115,8 +116,8 @@ impl IMMNotificationClient_Impl for DeviceChangeClient_Impl {
         role: ERole,
         _pwstrdefaultdeviceid: &PCWSTR,
     ) -> Result<()> {
-        if flow == eRender && role == eMultimedia {
-            debug!("default audio render device changed; scheduling rebind");
+        if (flow == eRender || flow == eCapture) && (role == eMultimedia || role == eCommunications) {
+            debug!("default audio device changed; scheduling rebind");
             let _ = self.rebind_tx.try_send(());
         }
         Ok(())
@@ -203,12 +204,38 @@ impl AudioEndpointController {
     }
 
     pub fn query_mixer_snapshot(&self) -> AudioMixerSnapshot {
-        let outputs = self.list_output_devices();
+        let outputs = self.list_devices(eRender, eMultimedia, "Audio Output");
+        let inputs = self.list_devices(eCapture, eCommunications, "Microphone");
         let sessions = self.list_app_sessions();
-        AudioMixerSnapshot { outputs, sessions }
+        let mic_muted = self.mic_muted();
+        let mic_active_apps = self.active_mic_apps();
+        let mic_in_use = !mic_active_apps.is_empty();
+        AudioMixerSnapshot {
+            outputs,
+            inputs,
+            sessions,
+            mic_muted,
+            mic_in_use,
+            mic_active_apps,
+        }
+    }
+
+    pub fn query_mic_privacy_state(&self) -> (bool, bool, Vec<String>) {
+        let mic_muted = self.mic_muted();
+        let apps = self.active_mic_apps();
+        let in_use = !apps.is_empty();
+        (in_use, mic_muted, apps)
     }
 
     pub fn set_default_output(&self, device_id: &str) -> Result<()> {
+        self.set_default_device(device_id, "output")
+    }
+
+    pub fn set_default_input(&self, device_id: &str) -> Result<()> {
+        self.set_default_device(device_id, "input")
+    }
+
+    fn set_default_device(&self, device_id: &str, kind: &str) -> Result<()> {
         let wide: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
         let policy: IPolicyConfig =
             unsafe { CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)? };
@@ -217,12 +244,84 @@ impl AudioEndpointController {
             let hr2 = policy.set_default_endpoint(PCWSTR(wide.as_ptr()), eMultimedia);
             let hr3 = policy.set_default_endpoint(PCWSTR(wide.as_ptr()), eCommunications);
             if hr1.is_err() && hr2.is_err() && hr3.is_err() {
-                warn!(?hr1, ?hr2, ?hr3, "IPolicyConfig::SetDefaultEndpoint failed");
+                warn!(?hr1, ?hr2, ?hr3, kind, "IPolicyConfig::SetDefaultEndpoint failed");
             } else {
-                info!(device_id = %device_id, "switched default audio output device");
+                info!(device_id = %device_id, kind, "switched default audio device");
             }
         }
         Ok(())
+    }
+
+    pub fn mic_muted(&self) -> bool {
+        let dev = unsafe {
+            self.enumerator
+                .GetDefaultAudioEndpoint(eCapture, eCommunications)
+                .or_else(|_| self.enumerator.GetDefaultAudioEndpoint(eCapture, eConsole))
+        };
+        let Ok(dev) = dev else {
+            return false;
+        };
+        let Ok(ep): Result<IAudioEndpointVolume> = (unsafe { dev.Activate(CLSCTX_ALL, None) })
+        else {
+            return false;
+        };
+        unsafe { ep.GetMute().map(|b| b.as_bool()).unwrap_or(false) }
+    }
+
+    pub fn toggle_mic_mute(&self) -> Result<()> {
+        let dev = unsafe {
+            self.enumerator
+                .GetDefaultAudioEndpoint(eCapture, eCommunications)
+                .or_else(|_| self.enumerator.GetDefaultAudioEndpoint(eCapture, eConsole))?
+        };
+        let ep: IAudioEndpointVolume = unsafe { dev.Activate(CLSCTX_ALL, None)? };
+        unsafe {
+            let muted = ep.GetMute()?.as_bool();
+            ep.SetMute(!muted, &GUID::zeroed())?;
+        }
+        Ok(())
+    }
+
+    fn active_mic_apps(&self) -> Vec<String> {
+        let Ok(collection) =
+            (unsafe { self.enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) })
+        else {
+            return Vec::new();
+        };
+        let dev_count = unsafe { collection.GetCount().unwrap_or(0) };
+        let mut apps = Vec::new();
+        for d in 0..dev_count {
+            let Ok(dev) = (unsafe { collection.Item(d) }) else {
+                continue;
+            };
+            let Ok(mgr): Result<IAudioSessionManager2> =
+                (unsafe { dev.Activate(CLSCTX_ALL, None) })
+            else {
+                continue;
+            };
+            let Ok(enumerator) = (unsafe { mgr.GetSessionEnumerator() }) else {
+                continue;
+            };
+            let count = unsafe { enumerator.GetCount().unwrap_or(0) };
+            for i in 0..count {
+                let Ok(ctrl) = (unsafe { enumerator.GetSession(i) }) else {
+                    continue;
+                };
+                if unsafe { ctrl.GetState().ok() } != Some(AudioSessionStateActive) {
+                    continue;
+                }
+                let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                    continue;
+                };
+                let pid = unsafe { ctrl2.GetProcessId().unwrap_or(0) };
+                let name = process_friendly_name(pid).unwrap_or_else(|| "Microphone".to_string());
+                if !apps.iter().any(|a: &String| a.eq_ignore_ascii_case(&name)) {
+                    apps.push(name);
+                }
+            }
+        }
+        apps.sort();
+        apps
     }
 
     pub fn set_app_volume(&self, session_id: &str, level: f32) -> Result<()> {
@@ -291,10 +390,16 @@ impl AudioEndpointController {
         Ok(())
     }
 
-    fn list_output_devices(&self) -> Vec<AudioOutputDevice> {
+    fn list_devices(
+        &self,
+        flow: EDataFlow,
+        default_role: ERole,
+        fallback_name: &str,
+    ) -> Vec<AudioOutputDevice> {
         let default_id = unsafe {
             self.enumerator
-                .GetDefaultAudioEndpoint(eRender, eMultimedia)
+                .GetDefaultAudioEndpoint(flow, default_role)
+                .or_else(|_| self.enumerator.GetDefaultAudioEndpoint(flow, eConsole))
                 .ok()
                 .and_then(|d| d.GetId().ok())
                 .map(pwstr_to_string_and_free)
@@ -302,7 +407,7 @@ impl AudioEndpointController {
         };
 
         let Ok(collection) =
-            (unsafe { self.enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) })
+            (unsafe { self.enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) })
         else {
             return Vec::new();
         };
@@ -328,7 +433,7 @@ impl AudioEndpointController {
                     .and_then(|store| store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME).ok())
                     .map(|pv| pv.to_string())
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "Audio Output".to_string())
+                    .unwrap_or_else(|| fallback_name.to_string())
             };
             out.push(AudioOutputDevice {
                 is_default: id == default_id,
@@ -336,7 +441,7 @@ impl AudioEndpointController {
                 name,
             });
         }
-        // Keep output devices in stable alphabetical order so clicking a device never makes the list jump.
+        // Keep devices in stable alphabetical order so clicking a device never makes the list jump.
         out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         out
     }

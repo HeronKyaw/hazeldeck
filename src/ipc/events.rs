@@ -21,6 +21,7 @@ pub enum ShellEvent {
     NotificationsChanged(NotificationSnapshot),
     CalendarChanged(CalendarSnapshot),
     AudioMixerChanged(AudioMixerSnapshot),
+    TrayAppsUpdated(Vec<crate::platform::tray::TrayAppItem>),
     TilingWorkspacesChanged(TilingWorkspaceSnapshot),
     Switcher(SwitcherEvent),
     IconReady(IconData),
@@ -128,7 +129,8 @@ pub struct NotificationItem {
     pub body: String,
     pub time_label: String,
     pub arrival_filetime: u64,
-    pub launch_url: Option<String>,
+    pub launch_args: Option<String>,
+    pub activation_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -186,7 +188,11 @@ pub struct AppAudioSession {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AudioMixerSnapshot {
     pub outputs: Vec<AudioOutputDevice>,
+    pub inputs: Vec<AudioOutputDevice>,
     pub sessions: Vec<AppAudioSession>,
+    pub mic_muted: bool,
+    pub mic_in_use: bool,
+    pub mic_active_apps: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -243,22 +249,9 @@ pub enum UiAction {
     ToggleScreenshotToolbar,
     SearchQueryChanged { query_id: u64, text: String },
     OpenSearch,
-    ToggleLauncher,
-    LauncherHideApp(String),
-    LauncherCreateFolder {
-        name: String,
-        app_keys: Vec<String>,
-    },
-    LauncherAddToFolder {
-        folder_name: String,
-        app_key: String,
-    },
-    LauncherRemoveFromFolder {
-        folder_name: String,
-        app_key: String,
-    },
-    LauncherDeleteFolder(String),
+    ToggleSearch,
     OpenSettings,
+    ShowOnboarding,
     ToggleControlCenter { anchor_x_px: i32, topbar_bottom_px: i32, monitor_id: String },
     ToggleWifiFlyout { anchor_x_px: i32, topbar_bottom_px: i32, monitor_id: String },
     ToggleVpnFlyout { anchor_x_px: i32, topbar_bottom_px: i32, monitor_id: String },
@@ -267,6 +260,34 @@ pub enum UiAction {
     ToggleCalendar { anchor_x_px: i32, topbar_bottom_px: i32, monitor_id: String },
     RefreshCalendar,
     OpenCalendarConfig,
+    DailyLogAdd {
+        date: String,
+        description: String,
+        from_minute: Option<u16>,
+        to_minute: Option<u16>,
+        duration_minutes: u32,
+    },
+    DailyLogUpdate {
+        id: u64,
+        description: String,
+        from_minute: Option<u16>,
+        to_minute: Option<u16>,
+        duration_minutes: u32,
+    },
+    DailyLogDelete(u64),
+    DailyLogSetWorkingHours(f32),
+    OpenDailyLogSettings,
+    ToggleTodoFlyout { anchor_x_px: i32, topbar_bottom_px: i32, monitor_id: String },
+    TodoAdd {
+        title: String,
+        priority: crate::todo::TodoPriority,
+        due_date: Option<String>,
+    },
+    TodoToggle(u64),
+    TodoCyclePriority(u64),
+    TodoDelete(u64),
+    TodoClearCompleted,
+    OpenTodoFile,
     ToggleNotifications { anchor_x_px: i32, topbar_bottom_px: i32, monitor_id: String },
     ToggleNotificationsHotkey,
     ToggleLanguageFlyout { anchor_x_px: i32, topbar_bottom_px: i32, monitor_id: String },
@@ -283,11 +304,15 @@ pub enum UiAction {
         monitor_id: String,
     },
     ShowNativeTrayOverflow { anchor_x_px: i32, anchor_y_px: i32 },
+    QuitTrayApp { app_key: String },
+    RefreshTrayFlyout,
     OpenTraySettings,
     ReorderTopbarRightItems(Vec<crate::config::TopbarItem>),
     SwitchInputLanguage(isize),
     RefreshAudioMixer,
     SetDefaultAudioOutput(String),
+    SetDefaultAudioInput(String),
+    ToggleMicMute,
     SetAppVolume { session_id: String, level: f32 },
     ToggleAppMute { session_id: String },
     DismissNotification(i64),
@@ -295,7 +320,8 @@ pub enum UiAction {
         id: i64,
         primary_id: String,
         app_name: String,
-        launch_url: Option<String>,
+        launch_args: Option<String>,
+        activation_type: Option<String>,
     },
     ClearAllNotifications,
     RefreshNotifications,
@@ -306,6 +332,7 @@ pub enum UiAction {
     SetProjection(ProjectionMode),
     SetPowerMode(PowerMode),
     ToggleEnergySaver,
+    RefreshPowerState,
     ToggleAirplaneMode,
     WifiConnect {
         ssid: String,
@@ -359,11 +386,22 @@ pub enum WindowEvent {
 pub enum HotkeyId {
     Recovery = 1,
     Search = 2,
-    Launcher = 3,
     Overview = 4,
     ScreenshotFull = 5,
     ScreenshotRegion = 6,
     ScreenshotToolbar = 7,
+    SnapLeft = 8,
+    SnapRight = 9,
+    SnapUp = 10,
+    SnapDown = 11,
+    SnapCenter = 12,
+    SnapTopLeft = 13,
+    SnapTopRight = 14,
+    SnapBottomLeft = 15,
+    SnapBottomRight = 16,
+    SnapRestore = 17,
+    SnapNextMonitor = 18,
+    SnapPrevMonitor = 19,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,6 +461,8 @@ pub enum HwCommand {
     ToggleMute,
     RefreshAudioMixer,
     SetDefaultAudioOutput(String),
+    SetDefaultAudioInput(String),
+    ToggleMicMute,
     SetAppVolume { session_id: String, level: f32 },
     ToggleAppMute { session_id: String },
     SetBrightness { monitor_id: String, level: u8 },
@@ -444,7 +484,6 @@ impl UiInvalidation {
     pub const DOCK: Self = Self(1 << 1);
     pub const HUD: Self = Self(1 << 2);
     pub const SEARCH: Self = Self(1 << 3);
-    pub const LAUNCHER: Self = Self(1 << 4);
     pub const SWITCHER: Self = Self(1 << 5);
     pub const THEME: Self = Self(1 << 6);
     pub const MONITORS: Self = Self(1 << 7);

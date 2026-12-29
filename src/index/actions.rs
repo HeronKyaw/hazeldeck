@@ -9,7 +9,6 @@ use crate::platform::win_events::{empty_recycle_bin, launch_path};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemActionKind {
     HazelDeckSettings,
-    OpenLauncher,
     LockScreen,
     Sleep,
     Hibernate,
@@ -40,12 +39,6 @@ pub const SYSTEM_ACTIONS: &[SystemActionDef] = &[
         title: "HazelDeck Settings",
         subtitle: "HazelDeck · Configure shell, theme, dock & taskbar cutover",
         keywords: "hazeldeck settings config preferences theme dock taskbar",
-    },
-    SystemActionDef {
-        kind: SystemActionKind::OpenLauncher,
-        title: "App Launcher",
-        subtitle: "HazelDeck · Browse installed apps grid",
-        keywords: "launcher apps grid drawer programs",
     },
     SystemActionDef {
         kind: SystemActionKind::LockScreen,
@@ -143,7 +136,6 @@ pub fn execute_system_action(kind: SystemActionKind) {
     info!(action = ?kind, "executing system action from Search");
     match kind {
         SystemActionKind::HazelDeckSettings
-        | SystemActionKind::OpenLauncher
         | SystemActionKind::ScreenshotSelection
         | SystemActionKind::ScreenshotFull
         | SystemActionKind::ScreenshotToolbar => {}

@@ -144,6 +144,7 @@ pub struct BatteryStatus {
     pub has_battery: bool,
     pub percent: u8,
     pub charging: bool,
+    pub ac_plugged: bool,
     pub energy_saver: bool,
     pub life_time_secs: Option<u32>,
 }
@@ -156,6 +157,7 @@ pub fn query_battery_status() -> BatteryStatus {
             has_battery: false,
             percent: 0,
             charging: false,
+            ac_plugged: false,
             energy_saver: false,
             life_time_secs: None,
         };
@@ -165,6 +167,7 @@ pub fn query_battery_status() -> BatteryStatus {
             has_battery: false,
             percent: 0,
             charging: false,
+            ac_plugged: sps.ACLineStatus == 1,
             energy_saver: sps.SystemStatusFlag != 0,
             life_time_secs: None,
         };
@@ -177,7 +180,8 @@ pub fn query_battery_status() -> BatteryStatus {
     BatteryStatus {
         has_battery: true,
         percent: sps.BatteryLifePercent.min(100),
-        charging: sps.ACLineStatus == 1 || (sps.BatteryFlag & 8) != 0,
+        charging: (sps.BatteryFlag & 8) != 0,
+        ac_plugged: sps.ACLineStatus == 1,
         energy_saver: sps.SystemStatusFlag != 0,
         life_time_secs,
     }

@@ -22,10 +22,10 @@ pub struct Config {
     pub search: SearchConfig,
     pub dock: DockConfig,
     pub topbar: TopbarConfig,
-    pub launcher: LauncherConfig,
     pub switcher: SwitcherConfig,
     pub notifications: NotificationsConfig,
     pub calendar: CalendarConfig,
+    pub daily_log: DailyLogConfig,
     pub theme: ThemeConfig,
     pub overview: OverviewConfig,
     pub screenshot: ScreenshotConfig,
@@ -44,10 +44,10 @@ impl Default for Config {
             search: SearchConfig::default(),
             dock: DockConfig::default(),
             topbar: TopbarConfig::default(),
-            launcher: LauncherConfig::default(),
             switcher: SwitcherConfig::default(),
             notifications: NotificationsConfig::default(),
             calendar: CalendarConfig::default(),
+            daily_log: DailyLogConfig::default(),
             theme: ThemeConfig::default(),
             overview: OverviewConfig::default(),
             screenshot: ScreenshotConfig::default(),
@@ -86,12 +86,11 @@ impl Config {
 
         self.dock.icon_size_dip = self.dock.icon_size_dip.clamp(24, 72);
         self.dock.magnification_scale = self.dock.magnification_scale.clamp(1.0, 2.0);
-        self.launcher.columns = self.launcher.columns.clamp(3, 8);
-        self.launcher.rows = self.launcher.rows.clamp(2, 6);
-        self.launcher.icon_size_dip = self.launcher.icon_size_dip.clamp(36, 76);
         self.switcher.icon_size_dip = self.switcher.icon_size_dip.clamp(32, 96);
         self.calendar.refresh_interval_minutes =
             self.calendar.refresh_interval_minutes.clamp(1, 1440);
+        self.daily_log.default_working_hours =
+            self.daily_log.default_working_hours.clamp(0.5, 24.0);
         self.theme.opacity = self.theme.opacity.clamp(0.3, 1.0);
         self.theme.corner_radius_dip = self.theme.corner_radius_dip.clamp(0.0, 24.0);
         self.theme.dock_spacing_dip = self.theme.dock_spacing_dip.clamp(4.0, 24.0);
@@ -123,6 +122,14 @@ impl Config {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReducedMotionMode {
+    System,
+    Always,
+    Never,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
@@ -131,6 +138,8 @@ pub struct GeneralConfig {
     pub backdrop: BackdropMode,
     pub fullscreen_bypass: bool,
     pub start_with_windows: bool,
+    pub onboarding_completed: bool,
+    pub reduced_motion: ReducedMotionMode,
 }
 
 impl Default for GeneralConfig {
@@ -141,6 +150,8 @@ impl Default for GeneralConfig {
             backdrop: BackdropMode::Mica,
             fullscreen_bypass: true,
             start_with_windows: false,
+            onboarding_completed: false,
+            reduced_motion: ReducedMotionMode::System,
         }
     }
 }
@@ -166,13 +177,28 @@ pub enum BackdropMode {
 pub struct HotkeysConfig {
     pub recovery: String,
     pub search: String,
-    pub launcher: String,
     pub overview: String,
     pub switcher_same_app: String,
     pub screenshot_fullscreen: String,
     pub screenshot_region: String,
     pub screenshot_toolbar: String,
-    /// Intercept solo Windows key taps to open the App Launcher instead of the Start Menu
+    pub snap_left: String,
+    pub snap_right: String,
+    pub snap_up: String,
+    pub snap_down: String,
+    pub snap_center: String,
+    pub snap_top_left: String,
+    pub snap_top_right: String,
+    pub snap_bottom_left: String,
+    pub snap_bottom_right: String,
+    pub snap_restore: String,
+    pub snap_next_monitor: String,
+    pub snap_prev_monitor: String,
+    /// Outer/inner gap in DIPs when snapping windows with HazelDeck shortcuts.
+    pub snap_gap_dip: u32,
+    /// Snap dragged resizable windows when released near a monitor edge or corner.
+    pub snap_drag_zones: bool,
+    /// Intercept solo Windows key taps to open Spotlight Search instead of the Start Menu
     /// (preserves all Win+<key> shortcuts such as Win+D, Win+E, Win+Shift+S).
     pub replace_win_key: bool,
 }
@@ -182,12 +208,25 @@ impl Default for HotkeysConfig {
         Self {
             recovery: "Ctrl+Alt+Shift+R".to_string(),
             search: "Alt+Space".to_string(),
-            launcher: "Ctrl+Alt+Space".to_string(),
             overview: "Ctrl+Alt+Tab".to_string(),
             switcher_same_app: "Alt+Grave".to_string(),
             screenshot_fullscreen: "Win+Shift+3".to_string(),
             screenshot_region: "Win+Shift+4".to_string(),
             screenshot_toolbar: "Win+Shift+5".to_string(),
+            snap_left: "Ctrl+Alt+Left".to_string(),
+            snap_right: "Ctrl+Alt+Right".to_string(),
+            snap_up: "Ctrl+Alt+Up".to_string(),
+            snap_down: "Ctrl+Alt+Down".to_string(),
+            snap_center: "Ctrl+Alt+C".to_string(),
+            snap_top_left: "Ctrl+Alt+U".to_string(),
+            snap_top_right: "Ctrl+Alt+I".to_string(),
+            snap_bottom_left: "Ctrl+Alt+J".to_string(),
+            snap_bottom_right: "Ctrl+Alt+K".to_string(),
+            snap_restore: "Ctrl+Alt+Backspace".to_string(),
+            snap_next_monitor: "Ctrl+Alt+Shift+Right".to_string(),
+            snap_prev_monitor: "Ctrl+Alt+Shift+Left".to_string(),
+            snap_gap_dip: 8,
+            snap_drag_zones: true,
             replace_win_key: true,
         }
     }
@@ -575,6 +614,7 @@ pub enum TopbarItem {
     Language,
     Battery,
     ControlCenter,
+    Todo,
     Notifications,
 }
 
@@ -633,7 +673,6 @@ impl BatteryDisplayStyle {
 pub struct TopbarConfig {
     pub clock_format: String,
     pub show_system_menu: bool,
-    pub show_launcher_button: bool,
     pub show_active_app: bool,
     pub show_window_title: bool,
     pub show_virtual_desktops: bool,
@@ -652,6 +691,7 @@ pub struct TopbarConfig {
     pub battery_style: BatteryDisplayStyle,
     pub show_network: bool,
     pub show_language: bool,
+    pub show_todo: bool,
     pub show_control_center: bool,
     pub show_notifications: bool,
     pub center_clock: bool,
@@ -664,7 +704,6 @@ impl Default for TopbarConfig {
         Self {
             clock_format: "%a %b %d  %H:%M".to_string(),
             show_system_menu: true,
-            show_launcher_button: false,
             show_active_app: true,
             show_window_title: false,
             show_virtual_desktops: true,
@@ -683,6 +722,7 @@ impl Default for TopbarConfig {
             battery_style: BatteryDisplayStyle::Beside,
             show_network: true,
             show_language: true,
+            show_todo: false,
             show_control_center: true,
             show_notifications: true,
             center_clock: true,
@@ -757,55 +797,6 @@ impl Default for NotificationsConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LauncherStyle {
-    Fullscreen,
-    Floating,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LauncherFolderConfig {
-    pub name: String,
-    pub apps: Vec<String>,
-}
-
-impl Default for LauncherFolderConfig {
-    fn default() -> Self {
-        Self {
-            name: "Folder".to_string(),
-            apps: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LauncherConfig {
-    pub style: LauncherStyle,
-    pub columns: usize,
-    pub rows: usize,
-    pub icon_size_dip: u32,
-    /// Lowercase `app_key` values hidden from the App Launcher grid.
-    pub hidden_apps: Vec<String>,
-    /// macOS Launchpad-style custom folders grouping apps by `app_key`.
-    pub folders: Vec<LauncherFolderConfig>,
-}
-
-impl Default for LauncherConfig {
-    fn default() -> Self {
-        Self {
-            style: LauncherStyle::Fullscreen,
-            columns: 6,
-            rows: 4,
-            icon_size_dip: 56,
-            hidden_apps: Vec::new(),
-            folders: Vec::new(),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SwitcherConfig {
@@ -862,6 +853,21 @@ impl Default for CalendarConfig {
         Self {
             refresh_interval_minutes: 15,
             feeds: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DailyLogConfig {
+    /// Default target working hours per day (default: 8.0).
+    pub default_working_hours: f32,
+}
+
+impl Default for DailyLogConfig {
+    fn default() -> Self {
+        Self {
+            default_working_hours: 8.0,
         }
     }
 }
@@ -985,6 +991,8 @@ pub struct ScreenshotConfig {
     pub window_shadow: bool,
     /// Padding around shadowed window captures in pixels.
     pub shadow_padding_px: u32,
+    /// Record system desktop audio (WASAPI loopback) in MP4 screen recordings.
+    pub record_system_audio: bool,
 }
 
 impl Default for ScreenshotConfig {
@@ -1000,6 +1008,7 @@ impl Default for ScreenshotConfig {
             include_cursor: false,
             window_shadow: true,
             shadow_padding_px: 28,
+            record_system_audio: true,
         }
     }
 }
@@ -1051,5 +1060,29 @@ mod tests {
         let mut cfg = Config::default();
         cfg.schema_version = 99;
         assert!(cfg.validate_and_normalize().is_err());
+    }
+
+    #[test]
+    fn legacy_launcher_section_is_safely_ignored() {
+        let legacy = r#"
+schema_version = 1
+
+[hotkeys]
+search = "Alt+Space"
+launcher = "Ctrl+Alt+Space"
+replace_win_key = true
+
+[topbar]
+show_launcher_button = true
+
+[launcher]
+style = "fullscreen"
+columns = 6
+rows = 4
+"#;
+        let mut cfg: Config = toml::from_str(legacy).expect("legacy config should parse");
+        cfg.validate_and_normalize()
+            .expect("legacy config should validate");
+        assert!(cfg.hotkeys.replace_win_key);
     }
 }

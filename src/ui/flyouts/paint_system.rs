@@ -67,19 +67,29 @@ pub(super) unsafe fn paint_notifications(rt: &ID2D1HwndRenderTarget, st: &mut Fl
         let clr_r = (rx - clr_w, hdr_top + 2.0, rx, hdr_bot - 2.0);
         let clr_idx = st.hits.len();
         st.hits.push((clr_r, HitId::NotifClearAll));
-        let bg = if st.hovered_hit == Some(clr_idx) {
-            pal.hover.as_ref()
-        } else {
-            pal.card.as_ref()
-        };
         let clr_rect = D2D_RECT_F {
             left: clr_r.0,
             top: clr_r.1,
             right: clr_r.2,
             bottom: clr_r.3,
         };
+        let clr_rr = D2D1_ROUNDED_RECT {
+            rect: clr_rect,
+            radiusX: 8.0,
+            radiusY: 8.0,
+        };
+        let bg = if st.hovered_hit == Some(clr_idx) {
+            pal.hover.as_ref()
+        } else {
+            pal.track.as_ref()
+        };
         unsafe {
-            draw_card(rt, clr_rect, bg, pal.border.as_ref());
+            if let Some(b) = bg {
+                rt.FillRoundedRectangle(&clr_rr, b);
+            }
+            if let Some(bd) = pal.border.as_ref() {
+                rt.DrawRoundedRectangle(&clr_rr, bd, 0.85, None);
+            }
         }
         if let Some(pb) = pal.tp.as_ref() {
             unsafe {
@@ -120,10 +130,82 @@ pub(super) unsafe fn paint_notifications(rt: &ID2D1HwndRenderTarget, st: &mut Fl
         }
     }
 
-    // Body area: notification cards or empty state
-    let list_top = 54.0;
+    // Body area: optional app-filter pill strip + notification cards or empty state
+    let mut list_top = 54.0;
     let footer_top = h - 44.0;
-    let items_len = st.notifications.items.len();
+
+    // Collect distinct apps in order of most recent notification.
+    let mut distinct_apps: Vec<String> = Vec::new();
+    for it in &st.notifications.items {
+        if !it.app_name.is_empty() && !distinct_apps.iter().any(|a| a == &it.app_name) {
+            distinct_apps.push(it.app_name.clone());
+        }
+    }
+    if distinct_apps.len() < 2 {
+        st.notif_app_filter = None;
+    } else if let Some(ref f) = st.notif_app_filter {
+        if !distinct_apps.iter().any(|a| a == f) {
+            st.notif_app_filter = None;
+        }
+    }
+
+    if distinct_apps.len() >= 2 {
+        let mut px = pad;
+        let py = 52.0;
+        let ph = 22.0;
+        let pills: Vec<(String, Option<String>)> = std::iter::once(("All".to_string(), None))
+            .chain(distinct_apps.iter().take(3).map(|a| (a.clone(), Some(a.clone()))))
+            .collect();
+        for (label, target) in pills {
+            let pw = ((label.chars().count().min(12) as f32) * 6.4 + 18.0).clamp(38.0, 96.0);
+            if px + pw > w - pad {
+                break;
+            }
+            let r = (px, py, px + pw, py + ph);
+            let active = st.notif_app_filter == target;
+            let idx = st.hits.len();
+            st.hits.push((r, HitId::NotifFilterApp(target)));
+            let rect = D2D_RECT_F {
+                left: r.0,
+                top: r.1,
+                right: r.2,
+                bottom: r.3,
+            };
+            let bg = if active {
+                pal.accent.as_ref()
+            } else if st.hovered_hit == Some(idx) {
+                pal.hover.as_ref()
+            } else {
+                pal.track.as_ref()
+            };
+            unsafe {
+                draw_card(rt, rect, bg, pal.border.as_ref());
+                if let Some(pb) = if active {
+                    accent_fg.as_ref().or(pal.tp.as_ref())
+                } else {
+                    pal.tp.as_ref()
+                } {
+                    draw_text(rt, &label, &st.center_fmt, pb, rect);
+                }
+            }
+            px += pw + 6.0;
+        }
+        list_top = 80.0;
+    }
+
+    let filtered_items: Vec<crate::ipc::NotificationItem> = st
+        .notifications
+        .items
+        .iter()
+        .filter(|it| {
+            st.notif_app_filter
+                .as_deref()
+                .map(|f| it.app_name == f)
+                .unwrap_or(true)
+        })
+        .cloned()
+        .collect();
+    let items_len = filtered_items.len();
 
     if items_len == 0 {
         let mid_y = (list_top + footer_top) * 0.5;
@@ -182,14 +264,64 @@ pub(super) unsafe fn paint_notifications(rt: &ID2D1HwndRenderTarget, st: &mut Fl
         }
     } else {
         let visible_cap = 4usize;
-        let card_h = 76.0;
+        let card_h = 78.0;
         let card_gap = 8.0;
         let has_scroll = items_len > visible_cap;
         let card_right = if has_scroll { w - pad - 8.0 } else { w - pad };
         let start = st.notif_scroll.min(items_len.saturating_sub(visible_cap));
         let end = (start + visible_cap).min(items_len);
 
-        let slice = st.notifications.items[start..end].to_vec();
+        // Rich, high-contrast toast-style card surfaces so notifications stay crisp even
+        // when the flyout floats over bright/white windows behind it.
+        let toast_card_bg = unsafe {
+            rt.CreateSolidColorBrush(
+                &to_d2d_color(if st.tokens.is_dark {
+                    ColorRgba::from_rgba_u8(24, 24, 28, 196)
+                } else {
+                    ColorRgba::from_rgba_u8(252, 252, 254, 218)
+                }),
+                None,
+            )
+            .ok()
+        };
+        let toast_card_hover = unsafe {
+            rt.CreateSolidColorBrush(
+                &to_d2d_color(if st.tokens.is_dark {
+                    ColorRgba::from_rgba_u8(36, 36, 42, 214)
+                } else {
+                    ColorRgba::from_rgba_u8(255, 255, 255, 236)
+                }),
+                None,
+            )
+            .ok()
+        };
+        let toast_card_border = unsafe {
+            rt.CreateSolidColorBrush(
+                &to_d2d_color(if st.tokens.is_dark {
+                    ColorRgba::from_rgba_u8(255, 255, 255, 28)
+                } else {
+                    ColorRgba::from_rgba_u8(0, 0, 0, 24)
+                }),
+                None,
+            )
+            .ok()
+        };
+        let body_brush = unsafe {
+            rt.CreateSolidColorBrush(
+                &to_d2d_color(st.tokens.text_primary.with_alpha(0.78)),
+                None,
+            )
+            .ok()
+        };
+        let meta_brush = unsafe {
+            rt.CreateSolidColorBrush(
+                &to_d2d_color(st.tokens.text_primary.with_alpha(0.60)),
+                None,
+            )
+            .ok()
+        };
+
+        let slice = filtered_items[start..end].to_vec();
         for (i, item) in slice.iter().enumerate() {
             let top = list_top + (i as f32) * (card_h + card_gap);
             let bot = top + card_h;
@@ -200,7 +332,7 @@ pub(super) unsafe fn paint_notifications(rt: &ID2D1HwndRenderTarget, st: &mut Fl
                 bottom: bot,
             };
 
-            let dismiss_r = (card_right - 26.0, top + 4.0, card_right - 4.0, top + 24.0);
+            let dismiss_r = (card_right - 26.0, top + 7.0, card_right - 6.0, top + 27.0);
             let dismiss_idx = st.hits.len();
             st.hits.push((dismiss_r, HitId::NotifDismiss(item.id)));
             let dismiss_hovered = st.hovered_hit == Some(dismiss_idx);
@@ -212,22 +344,36 @@ pub(super) unsafe fn paint_notifications(rt: &ID2D1HwndRenderTarget, st: &mut Fl
                     id: item.id,
                     primary_id: item.primary_id.clone(),
                     app_name: item.app_name.clone(),
-                    launch_url: item.launch_url.clone(),
+                    launch_args: item.launch_args.clone(),
+                    activation_type: item.activation_type.clone(),
                 },
             ));
-            let card_bg = if st.hovered_hit == Some(card_hit_idx) {
-                pal.hover.as_ref()
-            } else {
-                pal.card.as_ref()
-            };
+            let card_hovered =
+                st.hovered_hit == Some(card_hit_idx) || dismiss_hovered;
 
+            // Toast-style flat glass card (no washed-out white gradient or top specular bar)
+            let card_rr = D2D1_ROUNDED_RECT {
+                rect: card_rect,
+                radiusX: RADIUS_CARD,
+                radiusY: RADIUS_CARD,
+            };
+            let bg = if card_hovered {
+                toast_card_hover.as_ref().or(pal.hover.as_ref())
+            } else {
+                toast_card_bg.as_ref().or(pal.card.as_ref())
+            };
             unsafe {
-                draw_card(rt, card_rect, card_bg, pal.border.as_ref());
+                if let Some(b) = bg {
+                    rt.FillRoundedRectangle(&card_rr, b);
+                }
+                if let Some(bd) = toast_card_border.as_ref().or(pal.border.as_ref()) {
+                    rt.DrawRoundedRectangle(&card_rr, bd, 1.0, None);
+                }
             }
 
-            // Left icon badge (real app icon if cached, else Fluent category icon in tinted badge)
-            let icon_size = 32.0;
-            let icon_left = pad + 10.0;
+            // Left icon badge (36×36 matching toast notifications — no draw_card specular line)
+            let icon_size = 36.0;
+            let icon_left = pad + 12.0;
             let icon_top = top + (card_h - icon_size) * 0.5;
             let icon_rect = D2D_RECT_F {
                 left: icon_left,
@@ -261,7 +407,7 @@ pub(super) unsafe fn paint_notifications(rt: &ID2D1HwndRenderTarget, st: &mut Fl
                             r: tint.r,
                             g: tint.g,
                             b: tint.b,
-                            a: if st.tokens.is_dark { 0.24 } else { 0.16 },
+                            a: if st.tokens.is_dark { 0.25 } else { 0.16 },
                         }),
                         None,
                     )
@@ -270,13 +416,18 @@ pub(super) unsafe fn paint_notifications(rt: &ID2D1HwndRenderTarget, st: &mut Fl
                 let glyph_fg = unsafe {
                     rt.CreateSolidColorBrush(&to_d2d_color(tint), None).ok()
                 };
+                let badge_rr = D2D1_ROUNDED_RECT {
+                    rect: icon_rect,
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                };
                 unsafe {
-                    draw_card(
-                        rt,
-                        icon_rect,
-                        badge_bg.as_ref().or(pal.hover.as_ref()),
-                        pal.border.as_ref(),
-                    );
+                    if let Some(bg) = badge_bg.as_ref().or(pal.hover.as_ref()) {
+                        rt.FillRoundedRectangle(&badge_rr, bg);
+                    }
+                    if let Some(bd) = toast_card_border.as_ref().or(pal.border.as_ref()) {
+                        rt.DrawRoundedRectangle(&badge_rr, bd, 1.0, None);
+                    }
                 }
                 if let Some(fg) = glyph_fg
                     .as_ref()
@@ -284,66 +435,78 @@ pub(super) unsafe fn paint_notifications(rt: &ID2D1HwndRenderTarget, st: &mut Fl
                     .or(pal.tp.as_ref())
                 {
                     unsafe {
-                        draw_fluent_glyph(rt, &st.icon_sm, fg, glyph, icon_rect);
+                        draw_fluent_glyph(rt, &st.icon_md, fg, glyph, icon_rect);
                     }
                 }
             }
 
-            let text_left = icon_left + icon_size + 10.0;
+            let text_left = icon_left + icon_size + 12.0;
+            let time_right = if card_hovered {
+                card_right - 30.0
+            } else {
+                card_right - 12.0
+            };
 
-            // App name (top-left) + relative time (top-right before dismiss X)
-            if let Some(ab) = pal.accent.as_ref().or(pal.ts.as_ref()) {
+            // Subtle secondary app name + relative time (matches Toast visual hierarchy)
+            if let Some(mb) = meta_brush.as_ref().or(pal.ts.as_ref()) {
                 unsafe {
                     draw_text(
                         rt,
                         &item.app_name,
                         &st.sub_fmt,
-                        ab,
+                        mb,
                         D2D_RECT_F {
                             left: text_left,
-                            top: top + 6.0,
-                            right: card_right - 84.0,
-                            bottom: top + 22.0,
+                            top: top + 9.0,
+                            right: time_right - 52.0,
+                            bottom: top + 24.0,
                         },
                     );
-                }
-            }
-            if let Some(sb) = pal.ts.as_ref() {
-                unsafe {
                     draw_text(
                         rt,
                         &item.time_label,
                         &st.right_fmt,
-                        sb,
+                        mb,
                         D2D_RECT_F {
-                            left: card_right - 84.0,
-                            top: top + 6.0,
-                            right: card_right - 28.0,
-                            bottom: top + 22.0,
+                            left: time_right - 56.0,
+                            top: top + 9.0,
+                            right: time_right,
+                            bottom: top + 24.0,
                         },
                     );
                 }
             }
 
-            // Dismiss X button
-            let dismiss_rect = D2D_RECT_F {
-                left: dismiss_r.0,
-                top: dismiss_r.1,
-                right: dismiss_r.2,
-                bottom: dismiss_r.3,
-            };
-            if dismiss_hovered {
-                unsafe {
-                    draw_card(rt, dismiss_rect, pal.hover.as_ref(), None);
+            // Dismiss X button — cleanly revealed on card hover (matching Toast)
+            if card_hovered {
+                let dismiss_rect = D2D_RECT_F {
+                    left: dismiss_r.0,
+                    top: dismiss_r.1,
+                    right: dismiss_r.2,
+                    bottom: dismiss_r.3,
+                };
+                if dismiss_hovered {
+                    if let Some(hb) = pal.hover.as_ref() {
+                        unsafe {
+                            rt.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: dismiss_rect,
+                                    radiusX: 10.0,
+                                    radiusY: 10.0,
+                                },
+                                hb,
+                            );
+                        }
+                    }
                 }
-            }
-            if let Some(xb) = if dismiss_hovered {
-                pal.tp.as_ref()
-            } else {
-                pal.ts.as_ref()
-            } {
-                unsafe {
-                    draw_fluent_glyph(rt, &st.icon_sm, xb, GLYPH_CLOSE, dismiss_rect);
+                if let Some(xb) = if dismiss_hovered {
+                    pal.tp.as_ref()
+                } else {
+                    meta_brush.as_ref().or(pal.ts.as_ref())
+                } {
+                    unsafe {
+                        draw_fluent_glyph(rt, &st.icon_sm, xb, GLYPH_CLOSE, dismiss_rect);
+                    }
                 }
             }
 
@@ -362,28 +525,28 @@ pub(super) unsafe fn paint_notifications(rt: &ID2D1HwndRenderTarget, st: &mut Fl
                         pb,
                         D2D_RECT_F {
                             left: text_left,
-                            top: top + 24.0,
-                            right: card_right - 10.0,
-                            bottom: top + 44.0,
+                            top: top + 26.0,
+                            right: card_right - 12.0,
+                            bottom: top + 46.0,
                         },
                     );
                 }
             }
 
-            // Body snippet
+            // Body snippet (higher contrast for easy legibility)
             if !item.body.is_empty() {
-                if let Some(sb) = pal.ts.as_ref() {
+                if let Some(bb) = body_brush.as_ref().or(pal.ts.as_ref()) {
                     unsafe {
                         draw_text(
                             rt,
                             &item.body,
                             &st.sub_fmt,
-                            sb,
+                            bb,
                             D2D_RECT_F {
                                 left: text_left,
-                                top: top + 45.0,
-                                right: card_right - 10.0,
-                                bottom: bot - 6.0,
+                                top: top + 48.0,
+                                right: card_right - 12.0,
+                                bottom: bot - 8.0,
                             },
                         );
                     }
@@ -448,17 +611,35 @@ pub(super) unsafe fn paint_notifications(rt: &ID2D1HwndRenderTarget, st: &mut Fl
         right: set_r.2,
         bottom: set_r.3,
     };
-    unsafe {
-        draw_card(
-            rt,
-            set_rect,
-            if st.hovered_hit == Some(set_idx) {
-                pal.hover.as_ref()
+    let set_rr = D2D1_ROUNDED_RECT {
+        rect: set_rect,
+        radiusX: 10.0,
+        radiusY: 10.0,
+    };
+    let footer_bg = unsafe {
+        rt.CreateSolidColorBrush(
+            &to_d2d_color(if st.hovered_hit == Some(set_idx) {
+                if st.tokens.is_dark {
+                    ColorRgba::from_rgba_u8(40, 40, 46, 210)
+                } else {
+                    ColorRgba::from_rgba_u8(255, 255, 255, 232)
+                }
+            } else if st.tokens.is_dark {
+                ColorRgba::from_rgba_u8(24, 24, 28, 186)
             } else {
-                pal.card.as_ref()
-            },
-            pal.border.as_ref(),
-        );
+                ColorRgba::from_rgba_u8(250, 250, 252, 206)
+            }),
+            None,
+        )
+        .ok()
+    };
+    unsafe {
+        if let Some(bg) = footer_bg.as_ref().or(pal.card.as_ref()) {
+            rt.FillRoundedRectangle(&set_rr, bg);
+        }
+        if let Some(bd) = pal.border.as_ref() {
+            rt.DrawRoundedRectangle(&set_rr, bd, 0.9, None);
+        }
     }
     if let Some(pb) = pal.tp.as_ref() {
         unsafe {

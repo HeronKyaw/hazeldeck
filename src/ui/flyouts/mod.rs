@@ -1,16 +1,27 @@
 mod helpers;
 mod paint_calendar;
 mod paint_control_center;
+mod paint_daily_log;
 mod paint_media;
 mod paint_network;
 mod paint_system;
+mod paint_todo;
+mod text_field;
 
+pub(crate) use helpers::find_notification_icon_key;
 use helpers::*;
 use paint_calendar::paint_calendar;
 use paint_control_center::{paint_audio_mixer, paint_battery_popover, paint_control_center};
+use paint_daily_log::{
+    DailyLogField, DailyLogInputMode, paint_daily_log_panel, resolve_daily_log_form_duration,
+};
 use paint_media::paint_media_popover;
 use paint_network::{paint_bluetooth_popover, paint_vpn_popover, paint_wifi_popover};
 use paint_system::{paint_language_popover, paint_notifications, paint_tray_popover};
+use paint_todo::{paint_cal_right_tabs, paint_todo_panel};
+use text_field::{
+    TextFieldPaintBrushes, TextFieldState, hit_test_field_char_idx, paint_text_field,
+};
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -43,12 +54,14 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN,
-    VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW, RegisterClassW, SW_HIDE, SW_SHOW,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, KillTimer, LoadCursorW, PostMessageW,
+    RegisterClassW, SW_HIDE, SW_SHOW,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CHAR,
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
@@ -57,6 +70,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::config::BackdropMode;
+use crate::daily_log::{
+    DailyLogStore, format_date_key, format_duration, format_time_of_day, working_hours_to_minutes,
+};
 use crate::ipc::{
     AudioMixerSnapshot, CalendarEventItem, CalendarSnapshot, ConnectivityInfo, EventBus, IconData,
     NotificationSnapshot, NowPlayingInfo, PowerMode, ShellEvent, UiAction, WifiNetworkInfo,
@@ -93,15 +109,18 @@ const BAT_H_DIP: i32 = 262;
 const MEDIA_W_DIP: i32 = 342;
 const MEDIA_H_DIP: i32 = 228;
 const MEDIA_LYRICS_H_DIP: i32 = 420;
-const CAL_W_DIP: i32 = 344;
-const CAL_H_DIP: i32 = 596;
+const CAL_PANEL_W_DIP: i32 = 344;
+const DLOG_PANEL_W_DIP: i32 = 364;
+const CAL_W_DIP: i32 = CAL_PANEL_W_DIP + DLOG_PANEL_W_DIP;
+const CAL_H_DIP: i32 = 628;
 const NOTIF_W_DIP: i32 = 356;
-const NOTIF_H_DIP: i32 = 440;
+const NOTIF_H_DIP: i32 = 448;
 const AUDIO_W_DIP: i32 = 356;
 const LANG_W_DIP: i32 = 264;
 const TRAY_W_DIP: i32 = 268;
 const FLYOUT_PULSE_TIMER_ID: usize = 66;
 const FLYOUT_CLOCK_TIMER_ID: usize = 67;
+const FLYOUT_TRAY_REFRESH_TIMER_ID: usize = 68;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const GLYPH_WIFI: char = '\u{E701}';
@@ -150,11 +169,19 @@ enum FlyoutMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CalRightTab {
+    DailyLog,
+    Todo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DragSlider {
     None,
     Brightness,
     Volume,
     AppVolume(usize),
+    DailyLogText(DailyLogField),
+    TodoText,
 }
 
 #[derive(Debug, Clone)]
@@ -200,6 +227,27 @@ enum HitId {
     CalRefresh,
     CalOpenConfig,
     CalOpenUrl(String),
+    DailyLogCopySummary,
+    DailyLogOpenSettings,
+    DailyLogTargetDec,
+    DailyLogTargetInc,
+    DailyLogModeRange,
+    DailyLogModeDuration,
+    DailyLogFocus(DailyLogField),
+    DailyLogSubmit,
+    DailyLogCancelEdit,
+    DailyLogEdit(u64),
+    DailyLogDelete(u64),
+    CalRightTab(CalRightTab),
+    TodoFocusInput,
+    TodoCycleNewPriority,
+    TodoSubmit,
+    TodoSetFilter(crate::todo::TodoFilter),
+    TodoToggle(u64),
+    TodoCyclePriority(u64),
+    TodoDelete(u64),
+    TodoClearCompleted,
+    TodoOpenFile,
     NotifToggleDnd,
     NotifClearAll,
     NotifDismiss(i64),
@@ -207,10 +255,14 @@ enum HitId {
         id: i64,
         primary_id: String,
         app_name: String,
-        launch_url: Option<String>,
+        launch_args: Option<String>,
+        activation_type: Option<String>,
     },
     NotifSettings,
+    NotifFilterApp(Option<String>),
     SelectAudioOutput(String),
+    SelectAudioInput(String),
+    ToggleMicMute,
     ToggleAppMute(String),
     SoundSettings,
     SelectLanguage(isize),
@@ -247,6 +299,7 @@ struct FlyoutState {
     icon_bitmaps: HashMap<String, ID2D1Bitmap>,
     tray_apps: Vec<TrayAppItem>,
     tray_scroll: usize,
+    tray_quitting: HashMap<String, std::time::Instant>,
     monitor: Option<MonitorInfo>,
     anchor_x_px: i32,
     topbar_bottom_px: i32,
@@ -268,9 +321,32 @@ struct FlyoutState {
     now_playing: NowPlayingInfo,
     notifications: NotificationSnapshot,
     calendar: CalendarSnapshot,
+    daily_log: DailyLogStore,
+    dlog_working_hours: f32,
+    dlog_input_mode: DailyLogInputMode,
+    dlog_input_active: bool,
+    dlog_focus: DailyLogField,
+    dlog_desc_input: TextFieldState,
+    dlog_from_input: TextFieldState,
+    dlog_to_input: TextFieldState,
+    dlog_dur_input: TextFieldState,
+    dlog_field_rects: [(f32, f32, f32, f32); 4],
+    dlog_editing_id: Option<u64>,
+    dlog_error: Option<String>,
+    dlog_scroll: usize,
+    dlog_copied_until: Option<std::time::Instant>,
+    cal_right_tab: CalRightTab,
+    todo: crate::todo::TodoStore,
+    todo_input: TextFieldState,
+    todo_input_active: bool,
+    todo_input_rect: (f32, f32, f32, f32),
+    todo_new_priority: crate::todo::TodoPriority,
+    todo_filter: crate::todo::TodoFilter,
+    todo_scroll: usize,
     audio_mixer: AudioMixerSnapshot,
     input_language: InputLanguageState,
     battery: BatteryStatus,
+    energy_saver_ac_blocked: bool,
     active_power_mode: PowerMode,
     show_lyrics: bool,
     lyrics_scroll: usize,
@@ -278,6 +354,7 @@ struct FlyoutState {
     lyrics_last_active: Option<usize>,
     wifi_scroll: usize,
     notif_scroll: usize,
+    notif_app_filter: Option<String>,
     mixer_scroll: usize,
     volume_level: f32,
     volume_muted: bool,
@@ -299,6 +376,7 @@ struct FlyoutState {
     hits: Vec<((f32, f32, f32, f32), HitId)>,
     mouse_pos: Option<(f32, f32)>,
     hovered_hit: Option<usize>,
+    kbd_focus_hit: Option<usize>,
     hovered_slider: bool,
     tracking_mouse: bool,
     pulse_hit: Option<usize>,
@@ -342,6 +420,76 @@ impl FlyoutState {
         }
         idx
     }
+
+    pub(super) fn dlog_field_mut(&mut self, field: DailyLogField) -> (&mut TextFieldState, usize) {
+        match field {
+            DailyLogField::Description => (&mut self.dlog_desc_input, 120),
+            DailyLogField::From => (&mut self.dlog_from_input, 12),
+            DailyLogField::To => (&mut self.dlog_to_input, 12),
+            DailyLogField::Duration => (&mut self.dlog_dur_input, 24),
+        }
+    }
+
+    pub(super) fn dlog_field(&self, field: DailyLogField) -> &TextFieldState {
+        match field {
+            DailyLogField::Description => &self.dlog_desc_input,
+            DailyLogField::From => &self.dlog_from_input,
+            DailyLogField::To => &self.dlog_to_input,
+            DailyLogField::Duration => &self.dlog_dur_input,
+        }
+    }
+}
+
+fn submit_daily_log_form(st: &mut FlyoutState) -> Option<(EventBus, UiAction)> {
+    let desc = st.dlog_desc_input.as_str().trim().to_string();
+    if desc.is_empty() {
+        st.dlog_error = Some("Enter a task description".to_string());
+        st.dlog_focus = DailyLogField::Description;
+        return None;
+    }
+    let Some((from_minute, to_minute, duration_minutes)) = resolve_daily_log_form_duration(
+        st.dlog_input_mode,
+        st.dlog_from_input.as_str(),
+        st.dlog_to_input.as_str(),
+        st.dlog_dur_input.as_str(),
+    ) else {
+        st.dlog_error = Some(match st.dlog_input_mode {
+            DailyLogInputMode::Range => "Use HH:MM for From & To (e.g. 09:00 – 10:15)".to_string(),
+            DailyLogInputMode::Duration => "Use duration like 1h 14m, 45m, or 1.5h".to_string(),
+        });
+        return None;
+    };
+
+    let action = if let Some(id) = st.dlog_editing_id.take() {
+        UiAction::DailyLogUpdate {
+            id,
+            description: desc,
+            from_minute,
+            to_minute,
+            duration_minutes,
+        }
+    } else {
+        let date = format_date_key(
+            st.cal_selected_year,
+            st.cal_selected_month,
+            st.cal_selected_day,
+        );
+        UiAction::DailyLogAdd {
+            date,
+            description: desc,
+            from_minute,
+            to_minute,
+            duration_minutes,
+        }
+    };
+
+    st.dlog_desc_input.clear();
+    st.dlog_from_input.clear();
+    st.dlog_to_input.clear();
+    st.dlog_dur_input.clear();
+    st.dlog_error = None;
+    st.dlog_focus = DailyLogField::Description;
+    Some((st.bus.clone(), action))
 }
 
 thread_local! {
@@ -446,6 +594,7 @@ impl TopBarFlyouts {
                 icon_bitmaps: HashMap::new(),
                 tray_apps: Vec::new(),
                 tray_scroll: 0,
+                tray_quitting: HashMap::new(),
                 monitor: None,
                 anchor_x_px: 0,
                 topbar_bottom_px: 0,
@@ -469,9 +618,32 @@ impl TopBarFlyouts {
                 now_playing: NowPlayingInfo::default(),
                 notifications: NotificationSnapshot::default(),
                 calendar: CalendarSnapshot::default(),
+                daily_log: DailyLogStore::default(),
+                dlog_working_hours: 8.0,
+                dlog_input_mode: DailyLogInputMode::Range,
+                dlog_input_active: false,
+                dlog_focus: DailyLogField::Description,
+                dlog_desc_input: TextFieldState::new(),
+                dlog_from_input: TextFieldState::new(),
+                dlog_to_input: TextFieldState::new(),
+                dlog_dur_input: TextFieldState::new(),
+                dlog_field_rects: [(0.0, 0.0, 0.0, 0.0); 4],
+                dlog_editing_id: None,
+                dlog_error: None,
+                dlog_scroll: 0,
+                dlog_copied_until: None,
+                cal_right_tab: CalRightTab::DailyLog,
+                todo: crate::todo::TodoStore::default(),
+                todo_input: TextFieldState::new(),
+                todo_input_active: false,
+                todo_input_rect: (0.0, 0.0, 0.0, 0.0),
+                todo_new_priority: crate::todo::TodoPriority::Normal,
+                todo_filter: crate::todo::TodoFilter::All,
+                todo_scroll: 0,
                 audio_mixer: AudioMixerSnapshot::default(),
                 input_language: InputLanguageState::default(),
                 battery: query_battery_status(),
+                energy_saver_ac_blocked: false,
                 active_power_mode: PowerMode::Balanced,
                 show_lyrics: false,
                 lyrics_scroll: 0,
@@ -479,6 +651,7 @@ impl TopBarFlyouts {
                 lyrics_last_active: None,
                 wifi_scroll: 0,
                 notif_scroll: 0,
+                notif_app_filter: None,
                 mixer_scroll: 0,
                 volume_level: 0.5,
                 volume_muted: false,
@@ -498,6 +671,7 @@ impl TopBarFlyouts {
                 hits: Vec::new(),
                 mouse_pos: None,
                 hovered_hit: None,
+                kbd_focus_hit: None,
                 hovered_slider: false,
                 tracking_mouse: false,
                 pulse_hit: None,
@@ -647,6 +821,47 @@ impl TopBarFlyouts {
         );
     }
 
+    pub fn toggle_todo(
+        anchor_x_px: i32,
+        topbar_bottom_px: i32,
+        mon: &MonitorInfo,
+        state: &ShellState,
+    ) {
+        // If Calendar flyout is already visible on the Daily Log tab, switch directly to To-Do
+        // instead of dismissing it.
+        let switched_in_place = FLYOUT_STATE.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(st) = borrow.as_mut() else {
+                return false;
+            };
+            if st.visible && st.mode == FlyoutMode::Calendar && st.cal_right_tab != CalRightTab::Todo
+            {
+                st.cal_right_tab = CalRightTab::Todo;
+                st.dlog_input_active = false;
+                st.todo_input_active = true;
+                unsafe {
+                    let _ = InvalidateRect(st.hwnd, None, false);
+                }
+                return true;
+            }
+            st.cal_right_tab = CalRightTab::Todo;
+            st.dlog_input_active = false;
+            st.todo_input_active = true;
+            false
+        });
+        if switched_in_place {
+            return;
+        }
+        Self::toggle(
+            FlyoutMode::Calendar,
+            false,
+            anchor_x_px,
+            topbar_bottom_px,
+            mon,
+            state,
+        );
+    }
+
     pub fn toggle_language(
         anchor_x_px: i32,
         topbar_bottom_px: i32,
@@ -668,10 +883,13 @@ impl TopBarFlyouts {
         topbar_bottom_px: i32,
         mon: &MonitorInfo,
         state: &ShellState,
-        tray_apps: Vec<TrayAppItem>,
+        mut tray_apps: Vec<TrayAppItem>,
     ) {
         FLYOUT_STATE.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
+                let now = std::time::Instant::now();
+                st.tray_quitting.retain(|_, until| *until > now);
+                tray_apps.retain(|a| !st.tray_quitting.contains_key(&a.app_key.to_ascii_lowercase()));
                 st.tray_apps = tray_apps;
                 st.tray_scroll = 0;
             }
@@ -684,6 +902,113 @@ impl TopBarFlyouts {
             mon,
             state,
         );
+    }
+
+    /// Immediately removes a tray app that the user just quit so the Tray flyout
+    /// updates without waiting for the process to finish shutting down.
+    pub fn remove_tray_app(app_key: &str) {
+        let key_lower = app_key.to_ascii_lowercase();
+        if key_lower.is_empty() {
+            return;
+        }
+        let repaint = FLYOUT_STATE.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let st = borrow.as_mut()?;
+            st.tray_quitting.insert(
+                key_lower.clone(),
+                std::time::Instant::now() + std::time::Duration::from_millis(1500),
+            );
+            let before = st.tray_apps.len();
+            st.tray_apps
+                .retain(|a| a.app_key.to_ascii_lowercase() != key_lower);
+            if !st.visible || st.mode != FlyoutMode::Tray || st.tray_apps.len() == before {
+                return None;
+            }
+            let max_scroll = st.tray_apps.len().div_ceil(5).saturating_sub(5);
+            if st.tray_scroll > max_scroll {
+                st.tray_scroll = max_scroll;
+            }
+            let mut resized_rect = None;
+            let prev_w = st.width_px;
+            let prev_h = st.height_px;
+            if let Some((l, t, w_px, h_px)) = resize_flyout_for_mode(st) {
+                if st.width_px != prev_w || st.height_px != prev_h {
+                    st.height_tween = Tween::settled(st.height_dip);
+                    st.target_left_px = l;
+                    st.target_top_px = t;
+                    resized_rect = Some((l, t, w_px, h_px));
+                }
+            }
+            Some((st.hwnd, resized_rect))
+        });
+        if let Some((hwnd, resized_rect)) = repaint {
+            unsafe {
+                if let Some((l, t, w_px, h_px)) = resized_rect {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        l,
+                        t,
+                        w_px,
+                        h_px,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
+    }
+
+    /// Applies a fresh tray app snapshot while the Tray flyout is open, resizing
+    /// and repainting only when the list actually changed.
+    pub fn update_tray_apps(mut tray_apps: Vec<TrayAppItem>, state: &ShellState) {
+        let repaint = FLYOUT_STATE.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let st = borrow.as_mut()?;
+            if !st.visible || st.mode != FlyoutMode::Tray {
+                return None;
+            }
+            let now = std::time::Instant::now();
+            st.tray_quitting.retain(|_, until| *until > now);
+            tray_apps.retain(|a| !st.tray_quitting.contains_key(&a.app_key.to_ascii_lowercase()));
+            if st.tray_apps == tray_apps {
+                return None;
+            }
+            st.tray_apps = tray_apps;
+            st.icon_cache = state.icons.snapshot_by_key();
+            let max_scroll = st.tray_apps.len().div_ceil(5).saturating_sub(5);
+            if st.tray_scroll > max_scroll {
+                st.tray_scroll = max_scroll;
+            }
+            let mut resized_rect = None;
+            let prev_w = st.width_px;
+            let prev_h = st.height_px;
+            if let Some((l, t, w_px, h_px)) = resize_flyout_for_mode(st) {
+                if st.width_px != prev_w || st.height_px != prev_h {
+                    st.height_tween = Tween::settled(st.height_dip);
+                    st.target_left_px = l;
+                    st.target_top_px = t;
+                    resized_rect = Some((l, t, w_px, h_px));
+                }
+            }
+            Some((st.hwnd, resized_rect))
+        });
+        if let Some((hwnd, resized_rect)) = repaint {
+            unsafe {
+                if let Some((l, t, w_px, h_px)) = resized_rect {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        l,
+                        t,
+                        w_px,
+                        h_px,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
     }
 
     fn toggle(
@@ -748,6 +1073,9 @@ impl TopBarFlyouts {
             st.now_playing = state.now_playing.clone();
             st.notifications = state.notifications.clone();
             st.calendar = state.calendar.clone();
+            st.daily_log = state.daily_log.clone();
+            st.todo = state.todo.clone();
+            st.dlog_working_hours = state.config.daily_log.default_working_hours;
             st.audio_mixer = state.audio_mixer.clone();
             st.icon_cache = state.icons.snapshot_by_key();
             let active_hwnd = state
@@ -757,6 +1085,7 @@ impl TopBarFlyouts {
                 .and_then(|g| g.windows.first().copied());
             st.input_language = query_input_language(active_hwnd);
             st.battery = query_battery_status();
+            st.energy_saver_ac_blocked = false;
             if mode == FlyoutMode::Battery {
                 st.active_power_mode = crate::platform::media_smtc::query_active_power_mode();
             }
@@ -787,6 +1116,12 @@ impl TopBarFlyouts {
                 st.cal_copied_until = None;
                 st.cal_events_scroll = 0;
                 st.cal_hover_schedule = false;
+                st.dlog_input_active = false;
+                st.dlog_focus = DailyLogField::Description;
+                st.dlog_error = None;
+                st.dlog_copied_until = None;
+                st.dlog_scroll = 0;
+                st.dlog_editing_id = None;
             }
             st.mouse_pos = None;
             st.hovered_hit = None;
@@ -828,6 +1163,11 @@ impl TopBarFlyouts {
                 } else {
                     let _ = KillTimer(hwnd, FLYOUT_CLOCK_TIMER_ID);
                 }
+                if mode == FlyoutMode::Tray {
+                    let _ = SetTimer(hwnd, FLYOUT_TRAY_REFRESH_TIMER_ID, 400, None);
+                } else {
+                    let _ = KillTimer(hwnd, FLYOUT_TRAY_REFRESH_TIMER_ID);
+                }
                 let _ = InvalidateRect(hwnd, None, false);
             }
         }
@@ -863,6 +1203,9 @@ impl TopBarFlyouts {
             st.now_playing = state.now_playing.clone();
             st.notifications = state.notifications.clone();
             st.calendar = state.calendar.clone();
+            st.daily_log = state.daily_log.clone();
+            st.todo = state.todo.clone();
+            st.dlog_working_hours = state.config.daily_log.default_working_hours;
             if !matches!(st.dragging, DragSlider::AppVolume(_)) {
                 st.audio_mixer = state.audio_mixer.clone();
             }
@@ -893,7 +1236,16 @@ impl TopBarFlyouts {
                     }
                 }
             }
+            let prev_expected_es = st.battery.energy_saver;
             st.battery = query_battery_status();
+            if st.mode == FlyoutMode::Battery {
+                st.active_power_mode = crate::platform::media_smtc::query_active_power_mode();
+                if prev_expected_es && !st.battery.energy_saver && st.battery.ac_plugged {
+                    st.energy_saver_ac_blocked = true;
+                } else if st.battery.energy_saver || !st.battery.ac_plugged {
+                    st.energy_saver_ac_blocked = false;
+                }
+            }
             st.switch_wifi
                 .set_target(if st.connectivity.wifi_radio_on { 1.0 } else { 0.0 });
             st.switch_bt
@@ -987,6 +1339,7 @@ impl TopBarFlyouts {
             unsafe {
                 let _ = KillTimer(hwnd, FLYOUT_PULSE_TIMER_ID);
                 let _ = KillTimer(hwnd, FLYOUT_CLOCK_TIMER_ID);
+                let _ = KillTimer(hwnd, FLYOUT_TRAY_REFRESH_TIMER_ID);
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
@@ -1000,6 +1353,7 @@ impl Drop for TopBarFlyouts {
                 unsafe {
                     let _ = KillTimer(st.hwnd, FLYOUT_PULSE_TIMER_ID);
                     let _ = KillTimer(st.hwnd, FLYOUT_CLOCK_TIMER_ID);
+                    let _ = KillTimer(st.hwnd, FLYOUT_TRAY_REFRESH_TIMER_ID);
                     let _ = DestroyWindow(st.hwnd);
                 }
             }
@@ -1091,17 +1445,29 @@ unsafe extern "system" fn flyout_wndproc(
         WM_ERASEBKGND => LRESULT(1),
         WM_SETCURSOR => {
             if (lparam.0 & 0xFFFF) as u32 == 1 {
-                let is_hand = FLYOUT_STATE.with(|cell| {
-                    cell.borrow()
-                        .as_ref()
-                        .map(|st| {
-                            st.hovered_hit.is_some()
-                                || st.hovered_slider
-                                || st.dragging != DragSlider::None
-                        })
-                        .unwrap_or(false)
+                let cursor_id = FLYOUT_STATE.with(|cell| {
+                    let borrow = cell.borrow();
+                    let Some(st) = borrow.as_ref() else {
+                        return IDC_ARROW;
+                    };
+                    let dragging_text = matches!(
+                        st.dragging,
+                        DragSlider::DailyLogText(_) | DragSlider::TodoText
+                    );
+                    let hovering_text = st.hovered_hit.and_then(|idx| st.hits.get(idx)).is_some_and(
+                        |(_, id)| matches!(id, HitId::DailyLogFocus(_) | HitId::TodoFocusInput),
+                    );
+                    if dragging_text || hovering_text {
+                        IDC_IBEAM
+                    } else if st.hovered_hit.is_some()
+                        || st.hovered_slider
+                        || st.dragging != DragSlider::None
+                    {
+                        IDC_HAND
+                    } else {
+                        IDC_ARROW
+                    }
                 });
-                let cursor_id = if is_hand { IDC_HAND } else { IDC_ARROW };
                 unsafe {
                     if let Ok(cur) = LoadCursorW(None, cursor_id) {
                         SetCursor(cur);
@@ -1255,7 +1621,11 @@ unsafe extern "system" fn flyout_wndproc(
                     let Some(st) = borrow.as_mut() else {
                         return false;
                     };
-                    if !st.visible || st.mode != FlyoutMode::Calendar {
+                    if !st.visible
+                        || st.mode != FlyoutMode::Calendar
+                        || st.dlog_input_active
+                        || st.todo_input_active
+                    {
                         return false;
                     }
                     let now = unsafe { GetLocalTime() };
@@ -1283,6 +1653,19 @@ unsafe extern "system" fn flyout_wndproc(
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 }
+            } else if wparam.0 == FLYOUT_TRAY_REFRESH_TIMER_ID {
+                let bus_opt = FLYOUT_STATE.with(|cell| {
+                    let borrow = cell.borrow();
+                    let st = borrow.as_ref()?;
+                    if st.visible && st.mode == FlyoutMode::Tray {
+                        Some(st.bus.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(bus) = bus_opt {
+                    bus.emit(ShellEvent::Ui(UiAction::RefreshTrayFlyout));
+                }
             }
             LRESULT(0)
         }
@@ -1309,7 +1692,7 @@ unsafe extern "system" fn flyout_wndproc(
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             if vk == VK_ESCAPE.0 {
-                let cancelled_pw = FLYOUT_STATE.with(|cell| {
+                let cancelled_inner = FLYOUT_STATE.with(|cell| {
                     if let Some(st) = cell.borrow_mut().as_mut() {
                         if st.mode == FlyoutMode::Wifi && st.wifi_pw_target.is_some() {
                             st.wifi_pw_target = None;
@@ -1317,20 +1700,143 @@ unsafe extern "system" fn flyout_wndproc(
                             st.wifi_pw_reveal = false;
                             return true;
                         }
+                        if st.mode == FlyoutMode::Calendar
+                            && st.cal_right_tab == CalRightTab::Todo
+                            && st.todo_input_active
+                        {
+                            st.todo_input_active = false;
+                            return true;
+                        }
+                        if st.mode == FlyoutMode::Calendar
+                            && (st.dlog_editing_id.is_some() || st.dlog_input_active)
+                        {
+                            st.dlog_input_active = false;
+                            if st.dlog_editing_id.is_some() {
+                                st.dlog_editing_id = None;
+                                st.dlog_desc_input.clear();
+                                st.dlog_from_input.clear();
+                                st.dlog_to_input.clear();
+                                st.dlog_dur_input.clear();
+                            }
+                            st.dlog_error = None;
+                            return true;
+                        }
                     }
                     false
                 });
-                if cancelled_pw {
+                if cancelled_inner {
                     unsafe {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
                 } else {
                     TopBarFlyouts::hide();
                 }
+            } else if vk == VK_TAB.0 {
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+                let repaint = FLYOUT_STATE.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(st) = borrow.as_mut() else {
+                        return false;
+                    };
+                    if st.mode != FlyoutMode::Calendar {
+                        if st.hits.is_empty() {
+                            return false;
+                        }
+                        let len = st.hits.len();
+                        let next = match (st.kbd_focus_hit, shift) {
+                            (None, false) => 0,
+                            (None, true) => len - 1,
+                            (Some(i), false) => (i + 1) % len,
+                            (Some(i), true) => if i == 0 { len - 1 } else { i - 1 },
+                        };
+                        st.kbd_focus_hit = Some(next);
+                        return true;
+                    }
+                    if st.cal_right_tab == CalRightTab::Todo {
+                        st.todo_input_active = true;
+                        st.todo_input.select_all();
+                        return true;
+                    }
+                    if !st.dlog_input_active {
+                        st.dlog_input_active = true;
+                        st.dlog_focus = DailyLogField::Description;
+                        st.dlog_desc_input.select_all();
+                        return true;
+                    }
+                    st.dlog_focus = match (st.dlog_input_mode, st.dlog_focus, shift) {
+                        (DailyLogInputMode::Range, DailyLogField::Description, false) => {
+                            DailyLogField::From
+                        }
+                        (DailyLogInputMode::Range, DailyLogField::From, false) => DailyLogField::To,
+                        (DailyLogInputMode::Range, _, false) => DailyLogField::Description,
+                        (DailyLogInputMode::Range, DailyLogField::Description, true) => {
+                            DailyLogField::To
+                        }
+                        (DailyLogInputMode::Range, DailyLogField::To, true) => DailyLogField::From,
+                        (DailyLogInputMode::Range, _, true) => DailyLogField::Description,
+                        (DailyLogInputMode::Duration, DailyLogField::Description, _) => {
+                            DailyLogField::Duration
+                        }
+                        (DailyLogInputMode::Duration, _, _) => DailyLogField::Description,
+                    };
+                    let focus = st.dlog_focus;
+                    st.dlog_field_mut(focus).0.select_all();
+                    true
+                });
+                if repaint {
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            } else if wparam.0 == FLYOUT_TRAY_REFRESH_TIMER_ID {
+                let bus_opt = FLYOUT_STATE.with(|cell| {
+                    let borrow = cell.borrow();
+                    let st = borrow.as_ref()?;
+                    if st.visible && st.mode == FlyoutMode::Tray {
+                        Some(st.bus.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(bus) = bus_opt {
+                    bus.emit(ShellEvent::Ui(UiAction::RefreshTrayFlyout));
+                }
             } else if vk == VK_RETURN.0 {
                 let submit = FLYOUT_STATE.with(|cell| {
                     let mut borrow = cell.borrow_mut();
                     let st = borrow.as_mut()?;
+                    if st.mode == FlyoutMode::Calendar
+                        && st.cal_right_tab == CalRightTab::DailyLog
+                        && st.dlog_input_active
+                    {
+                        let res = submit_daily_log_form(st);
+                        unsafe {
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                        return res;
+                    }
+                    if st.mode == FlyoutMode::Calendar
+                        && st.cal_right_tab == CalRightTab::Todo
+                        && st.todo_input_active
+                    {
+                        let title = st.todo_input.as_str().trim().to_string();
+                        if !title.is_empty() {
+                            st.todo_input.clear();
+                            let priority = st.todo_new_priority;
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            return Some((
+                                st.bus.clone(),
+                                UiAction::TodoAdd {
+                                    title,
+                                    priority,
+                                    due_date: None,
+                                },
+                            ));
+                        }
+                        return None;
+                    }
                     if st.mode == FlyoutMode::Wifi {
                         if let Some(net) = st.wifi_pw_target.clone() {
                             if !st.wifi_pw_input.is_empty() {
@@ -1361,14 +1867,108 @@ unsafe extern "system" fn flyout_wndproc(
                 });
                 if let Some((bus, act)) = submit {
                     bus.emit(ShellEvent::Ui(act));
+                } else {
+                    let click_pt = FLYOUT_STATE.with(|cell| {
+                        let borrow = cell.borrow();
+                        let st = borrow.as_ref()?;
+                        let idx = st.kbd_focus_hit?;
+                        let (r, _) = st.hits.get(idx)?;
+                        let scale = (st.dpi.max(96) as f32) / 96.0;
+                        let cx = (((r.0 + r.2) * 0.5) * scale).round() as i32;
+                        let cy = (((r.1 + r.3) * 0.5) * scale).round() as i32;
+                        Some((cx, cy))
+                    });
+                    if let Some((cx, cy)) = click_pt {
+                        let lp = LPARAM((((cy as u32 & 0xFFFF) << 16) | (cx as u32 & 0xFFFF)) as isize);
+                        unsafe {
+                            let _ = PostMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), lp);
+                        }
+                    }
                 }
             } else {
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+                let handled_dlog_edit = FLYOUT_STATE.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(st) = borrow.as_mut() else {
+                        return false;
+                    };
+                    if !st.visible {
+                        return false;
+                    }
+                    let (field, max_len, is_dlog) =
+                        if st.mode == FlyoutMode::Calendar
+                            && st.cal_right_tab == CalRightTab::DailyLog
+                            && st.dlog_input_active
+                        {
+                            let focus = st.dlog_focus;
+                            let (f, m) = st.dlog_field_mut(focus);
+                            (f, m, true)
+                        } else if st.mode == FlyoutMode::Calendar
+                            && st.cal_right_tab == CalRightTab::Todo
+                            && st.todo_input_active
+                        {
+                            (&mut st.todo_input, 120usize, false)
+                        } else {
+                            return false;
+                        };
+                    let mut edited = false;
+                    let mut handled = true;
+
+                    if vk == VK_LEFT.0 {
+                        field.move_left(ctrl, shift);
+                    } else if vk == VK_RIGHT.0 {
+                        field.move_right(ctrl, shift);
+                    } else if vk == VK_HOME.0 {
+                        field.move_home(shift);
+                    } else if vk == VK_END.0 {
+                        field.move_end(shift);
+                    } else if vk == VK_BACK.0 {
+                        edited = field.backspace(ctrl);
+                    } else if vk == VK_DELETE.0 {
+                        edited = field.delete(ctrl);
+                    } else if ctrl && vk == b'A' as u16 {
+                        field.select_all();
+                    } else if ctrl && vk == b'C' as u16 {
+                        let sel = field.selected_text();
+                        if !sel.is_empty() {
+                            write_clipboard_text(&sel);
+                        }
+                    } else if ctrl && vk == b'X' as u16 {
+                        if let Some(cut) = field.cut() {
+                            write_clipboard_text(&cut);
+                            edited = true;
+                        }
+                    } else if ctrl && vk == b'V' as u16 {
+                        if let Some(clip) = read_clipboard_text() {
+                            edited = field.insert_str(&clip, max_len);
+                        }
+                    } else {
+                        handled = false;
+                    }
+
+                    if edited && is_dlog {
+                        st.dlog_error = None;
+                    }
+                    handled
+                });
+                if handled_dlog_edit {
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    return LRESULT(0);
+                }
+
                 let cal_repaint = FLYOUT_STATE.with(|cell| {
                     let mut borrow = cell.borrow_mut();
                     let Some(st) = borrow.as_mut() else {
                         return false;
                     };
-                    if !st.visible || st.mode != FlyoutMode::Calendar {
+                    if !st.visible
+                        || st.mode != FlyoutMode::Calendar
+                        || st.dlog_input_active
+                        || st.todo_input_active
+                    {
                         return false;
                     }
                     let step_days = |st: &mut FlyoutState, delta: i64| {
@@ -1418,6 +2018,60 @@ unsafe extern "system" fn flyout_wndproc(
                     unsafe {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
+                } else if vk == VK_UP.0
+                    || vk == VK_DOWN.0
+                    || vk == VK_HOME.0
+                    || vk == VK_END.0
+                    || vk == VK_SPACE.0
+                {
+                    let nav_res: Option<(bool, Option<(i32, i32)>)> = FLYOUT_STATE.with(|cell| {
+                        let mut borrow = cell.borrow_mut();
+                        let st = borrow.as_mut()?;
+                        if st.mode == FlyoutMode::Calendar
+                            || (st.mode == FlyoutMode::Wifi && st.wifi_pw_target.is_some())
+                        {
+                            return None;
+                        }
+                        if st.hits.is_empty() {
+                            return None;
+                        }
+                        if vk == VK_SPACE.0 {
+                            let idx = st.kbd_focus_hit?;
+                            let (r, _) = st.hits.get(idx)?;
+                            let scale = (st.dpi.max(96) as f32) / 96.0;
+                            let cx = (((r.0 + r.2) * 0.5) * scale).round() as i32;
+                            let cy = (((r.1 + r.3) * 0.5) * scale).round() as i32;
+                            return Some((false, Some((cx, cy))));
+                        }
+                        let len = st.hits.len();
+                        let next = if vk == VK_HOME.0 {
+                            0
+                        } else if vk == VK_END.0 {
+                            len - 1
+                        } else if vk == VK_DOWN.0 {
+                            st.kbd_focus_hit.map(|i| (i + 1) % len).unwrap_or(0)
+                        } else {
+                            st.kbd_focus_hit
+                                .map(|i| if i == 0 { len - 1 } else { i - 1 })
+                                .unwrap_or(len - 1)
+                        };
+                        st.kbd_focus_hit = Some(next);
+                        Some((true, None))
+                    });
+                    if let Some((repaint, click_pt)) = nav_res {
+                        if let Some((cx, cy)) = click_pt {
+                            let lp = LPARAM(
+                                (((cy as u32 & 0xFFFF) << 16) | (cx as u32 & 0xFFFF)) as isize,
+                            );
+                            unsafe {
+                                let _ = PostMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), lp);
+                            }
+                        } else if repaint {
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                        }
+                    }
                 }
             }
             LRESULT(0)
@@ -1429,6 +2083,36 @@ unsafe extern "system" fn flyout_wndproc(
                 let Some(st) = borrow.as_mut() else {
                     return false;
                 };
+                if st.mode == FlyoutMode::Calendar
+                    && st.cal_right_tab == CalRightTab::Todo
+                    && st.todo_input_active
+                {
+                    if ch_u32 < 32 || ch_u32 == 127 {
+                        return false;
+                    }
+                    return char::from_u32(ch_u32)
+                        .map(|c| st.todo_input.insert_char(c, 120))
+                        .unwrap_or(false);
+                }
+                if st.mode == FlyoutMode::Calendar
+                    && st.cal_right_tab == CalRightTab::DailyLog
+                    && st.dlog_input_active
+                {
+                    // Control characters (Backspace, Ctrl+A/C/X/V, Ctrl+Backspace 0x7F)
+                    // are handled in WM_KEYDOWN with full cursor & selection support.
+                    if ch_u32 < 32 || ch_u32 == 127 {
+                        return false;
+                    }
+                    let focus = st.dlog_focus;
+                    let (field, max_len) = st.dlog_field_mut(focus);
+                    let changed = char::from_u32(ch_u32)
+                        .map(|c| field.insert_char(c, max_len))
+                        .unwrap_or(false);
+                    if changed {
+                        st.dlog_error = None;
+                    }
+                    return changed;
+                }
                 if st.mode != FlyoutMode::Wifi || st.wifi_pw_target.is_none() {
                     return false;
                 }
@@ -1771,8 +2455,12 @@ unsafe extern "system" fn flyout_wndproc(
                         HitId::VpnSettings => return Post::OpenUri("ms-settings:network-vpn"),
                         HitId::ToggleEnergySaver => {
                             st.battery.energy_saver = !st.battery.energy_saver;
+                            st.energy_saver_ac_blocked = false;
                             st.switch_energy
                                 .set_target(if st.battery.energy_saver { 1.0 } else { 0.0 });
+                            unsafe {
+                                let _ = SetTimer(hwnd, FLYOUT_PULSE_TIMER_ID, 16, None);
+                            }
                             return Post::Action(st.bus.clone(), UiAction::ToggleEnergySaver, false);
                         }
                         HitId::SetPowerMode(mode) => {
@@ -1863,6 +2551,10 @@ unsafe extern "system" fn flyout_wndproc(
                             st.cal_selected_month = st.today_month;
                             st.cal_selected_day = st.today_day;
                             st.cal_events_scroll = 0;
+                            st.dlog_scroll = 0;
+                            st.dlog_editing_id = None;
+                            st.dlog_input_active = false;
+                            st.dlog_error = None;
                             unsafe {
                                 let _ = InvalidateRect(hwnd, None, false);
                             }
@@ -1874,6 +2566,10 @@ unsafe extern "system" fn flyout_wndproc(
                             st.cal_selected_month = month;
                             st.cal_selected_day = day;
                             st.cal_events_scroll = 0;
+                            st.dlog_scroll = 0;
+                            st.dlog_editing_id = None;
+                            st.dlog_input_active = false;
+                            st.dlog_error = None;
                             unsafe {
                                 let _ = InvalidateRect(hwnd, None, false);
                             }
@@ -1911,6 +2607,242 @@ unsafe extern "system" fn flyout_wndproc(
                         HitId::CalOpenUrl(url) => {
                             return Post::OpenUrl(url);
                         }
+                        HitId::DailyLogCopySummary => {
+                            let date_key = format_date_key(
+                                st.cal_selected_year,
+                                st.cal_selected_month,
+                                st.cal_selected_day,
+                            );
+                            let target = working_hours_to_minutes(st.dlog_working_hours);
+                            let summary = st.daily_log.format_day_summary(&date_key, target);
+                            if write_clipboard_text(&summary) {
+                                st.dlog_copied_until = Some(
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_millis(1600),
+                                );
+                                unsafe {
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
+                            }
+                        }
+                        HitId::DailyLogOpenSettings => {
+                            return Post::Action(
+                                st.bus.clone(),
+                                UiAction::OpenDailyLogSettings,
+                                true,
+                            );
+                        }
+                        HitId::DailyLogTargetDec => {
+                            let next = ((st.dlog_working_hours * 2.0).round() - 1.0)
+                                .max(1.0)
+                                / 2.0;
+                            st.dlog_working_hours = next;
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            return Post::Action(
+                                st.bus.clone(),
+                                UiAction::DailyLogSetWorkingHours(next),
+                                false,
+                            );
+                        }
+                        HitId::DailyLogTargetInc => {
+                            let next = ((st.dlog_working_hours * 2.0).round() + 1.0)
+                                .min(48.0)
+                                / 2.0;
+                            st.dlog_working_hours = next;
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            return Post::Action(
+                                st.bus.clone(),
+                                UiAction::DailyLogSetWorkingHours(next),
+                                false,
+                            );
+                        }
+                        HitId::DailyLogModeRange => {
+                            st.dlog_input_mode = DailyLogInputMode::Range;
+                            if st.dlog_focus == DailyLogField::Duration {
+                                st.dlog_focus = DailyLogField::From;
+                            }
+                            st.dlog_error = None;
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                        }
+                        HitId::DailyLogModeDuration => {
+                            st.dlog_input_mode = DailyLogInputMode::Duration;
+                            if matches!(st.dlog_focus, DailyLogField::From | DailyLogField::To) {
+                                st.dlog_focus = DailyLogField::Duration;
+                            }
+                            st.dlog_error = None;
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                        }
+                        HitId::DailyLogFocus(field) => {
+                            let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+                            let already_focused = st.dlog_input_active && st.dlog_focus == field;
+                            st.dlog_input_active = true;
+                            st.dlog_focus = field;
+                            st.dlog_error = None;
+                            let rect = st.dlog_field_rects[field.index()];
+                            let pos = hit_test_field_char_idx(
+                                &st.d2d,
+                                &st.sub_fmt,
+                                st.dlog_field(field),
+                                rect,
+                                x,
+                            );
+                            st.dlog_field_mut(field)
+                                .0
+                                .move_to(pos, shift && already_focused);
+                            st.dragging = DragSlider::DailyLogText(field);
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            return Post::Capture;
+                        }
+                        HitId::DailyLogSubmit => {
+                            let res = submit_daily_log_form(st);
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            if let Some((bus, act)) = res {
+                                return Post::Action(bus, act, false);
+                            }
+                        }
+                        HitId::DailyLogCancelEdit => {
+                            st.dlog_editing_id = None;
+                            st.dlog_input_active = false;
+                            st.dlog_desc_input.clear();
+                            st.dlog_from_input.clear();
+                            st.dlog_to_input.clear();
+                            st.dlog_dur_input.clear();
+                            st.dlog_error = None;
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                        }
+                        HitId::DailyLogEdit(id) => {
+                            if let Some(entry) =
+                                st.daily_log.entries.iter().find(|e| e.id == id).cloned()
+                            {
+                                st.dlog_editing_id = Some(entry.id);
+                                st.dlog_input_active = true;
+                                st.dlog_desc_input.set_text(entry.description);
+                                if let (Some(f), Some(t)) = (entry.from_minute, entry.to_minute) {
+                                    st.dlog_input_mode = DailyLogInputMode::Range;
+                                    st.dlog_from_input.set_text(format_time_of_day(f));
+                                    st.dlog_to_input.set_text(format_time_of_day(t));
+                                    st.dlog_dur_input.clear();
+                                } else {
+                                    st.dlog_input_mode = DailyLogInputMode::Duration;
+                                    st.dlog_dur_input
+                                        .set_text(format_duration(entry.duration_minutes));
+                                    st.dlog_from_input.clear();
+                                    st.dlog_to_input.clear();
+                                }
+                                st.dlog_focus = DailyLogField::Description;
+                                st.dlog_error = None;
+                                unsafe {
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
+                            }
+                        }
+                        HitId::DailyLogDelete(id) => {
+                            if st.dlog_editing_id == Some(id) {
+                                st.dlog_editing_id = None;
+                                st.dlog_desc_input.clear();
+                                st.dlog_from_input.clear();
+                                st.dlog_to_input.clear();
+                                st.dlog_dur_input.clear();
+                            }
+                            return Post::Action(
+                                st.bus.clone(),
+                                UiAction::DailyLogDelete(id),
+                                false,
+                            );
+                        }
+                        HitId::CalRightTab(tab) => {
+                            st.cal_right_tab = tab;
+                            st.dlog_input_active = false;
+                            st.todo_input_active = tab == CalRightTab::Todo;
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                        }
+                        HitId::TodoFocusInput => {
+                            let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+                            let already_focused = st.todo_input_active;
+                            st.todo_input_active = true;
+                            let idx = hit_test_field_char_idx(
+                                &st.d2d,
+                                &st.sub_fmt,
+                                &st.todo_input,
+                                st.todo_input_rect,
+                                x,
+                            );
+                            st.todo_input.move_to(idx, shift && already_focused);
+                            st.dragging = DragSlider::TodoText;
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            return Post::Capture;
+                        }
+                        HitId::TodoCycleNewPriority => {
+                            st.todo_new_priority = st.todo_new_priority.cycle();
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                        }
+                        HitId::TodoSubmit => {
+                            let title = st.todo_input.as_str().trim().to_string();
+                            if !title.is_empty() {
+                                st.todo_input.clear();
+                                let priority = st.todo_new_priority;
+                                return Post::Action(
+                                    st.bus.clone(),
+                                    UiAction::TodoAdd {
+                                        title,
+                                        priority,
+                                        due_date: None,
+                                    },
+                                    false,
+                                );
+                            }
+                        }
+                        HitId::TodoSetFilter(f) => {
+                            st.todo_filter = f;
+                            st.todo_scroll = 0;
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                        }
+                        HitId::TodoToggle(id) => {
+                            return Post::Action(st.bus.clone(), UiAction::TodoToggle(id), false);
+                        }
+                        HitId::TodoCyclePriority(id) => {
+                            return Post::Action(
+                                st.bus.clone(),
+                                UiAction::TodoCyclePriority(id),
+                                false,
+                            );
+                        }
+                        HitId::TodoDelete(id) => {
+                            return Post::Action(st.bus.clone(), UiAction::TodoDelete(id), false);
+                        }
+                        HitId::TodoClearCompleted => {
+                            st.todo_scroll = 0;
+                            return Post::Action(
+                                st.bus.clone(),
+                                UiAction::TodoClearCompleted,
+                                false,
+                            );
+                        }
+                        HitId::TodoOpenFile => {
+                            return Post::Action(st.bus.clone(), UiAction::OpenTodoFile, true);
+                        }
                         HitId::NotifToggleDnd => {
                             return Post::Action(st.bus.clone(), UiAction::ToggleDoNotDisturb, false);
                         }
@@ -1933,7 +2865,8 @@ unsafe extern "system" fn flyout_wndproc(
                             id,
                             primary_id,
                             app_name,
-                            launch_url,
+                            launch_args,
+                            activation_type,
                         } => {
                             return Post::Action(
                                 st.bus.clone(),
@@ -1941,7 +2874,8 @@ unsafe extern "system" fn flyout_wndproc(
                                     id,
                                     primary_id,
                                     app_name,
-                                    launch_url,
+                                    launch_args,
+                                    activation_type,
                                 },
                                 true,
                             );
@@ -1949,10 +2883,32 @@ unsafe extern "system" fn flyout_wndproc(
                         HitId::NotifSettings => {
                             return Post::OpenUri("ms-settings:notifications");
                         }
+                        HitId::NotifFilterApp(app_opt) => {
+                            st.notif_app_filter = app_opt;
+                            st.notif_scroll = 0;
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            return Post::None;
+                        }
                         HitId::SelectAudioOutput(device_id) => {
                             return Post::Action(
                                 st.bus.clone(),
                                 UiAction::SetDefaultAudioOutput(device_id),
+                                false,
+                            );
+                        }
+                        HitId::SelectAudioInput(device_id) => {
+                            return Post::Action(
+                                st.bus.clone(),
+                                UiAction::SetDefaultAudioInput(device_id),
+                                false,
+                            );
+                        }
+                        HitId::ToggleMicMute => {
+                            return Post::Action(
+                                st.bus.clone(),
+                                UiAction::ToggleMicMute,
                                 false,
                             );
                         }
@@ -2079,6 +3035,36 @@ unsafe extern "system" fn flyout_wndproc(
                                     return true;
                                 }
                             }
+                        }
+                        return false;
+                    }
+                    DragSlider::DailyLogText(field) => {
+                        let rect = st.dlog_field_rects[field.index()];
+                        let pos = hit_test_field_char_idx(
+                            &st.d2d,
+                            &st.sub_fmt,
+                            st.dlog_field(field),
+                            rect,
+                            x,
+                        );
+                        let (tf, _) = st.dlog_field_mut(field);
+                        if tf.cursor != pos {
+                            tf.move_to(pos, true);
+                            return true;
+                        }
+                        return false;
+                    }
+                    DragSlider::TodoText => {
+                        let pos = hit_test_field_char_idx(
+                            &st.d2d,
+                            &st.sub_fmt,
+                            &st.todo_input,
+                            st.todo_input_rect,
+                            x,
+                        );
+                        if st.todo_input.cursor != pos {
+                            st.todo_input.move_to(pos, true);
+                            return true;
                         }
                         return false;
                     }
@@ -2288,6 +3274,44 @@ unsafe extern "system" fn flyout_wndproc(
                         return true;
                     }
                 } else if st.mode == FlyoutMode::Calendar {
+                    let over_right = st
+                        .mouse_pos
+                        .is_some_and(|(mx, _)| mx >= CAL_PANEL_W_DIP as f32);
+                    if over_right {
+                        if st.cal_right_tab == CalRightTab::Todo {
+                            let count = st.todo.filtered_items(st.todo_filter).len();
+                            let max_scroll = count.saturating_sub(8);
+                            if delta < 0 {
+                                let next = (st.todo_scroll + 1).min(max_scroll);
+                                if next != st.todo_scroll {
+                                    st.todo_scroll = next;
+                                    return true;
+                                }
+                            } else if st.todo_scroll > 0 {
+                                st.todo_scroll = st.todo_scroll.saturating_sub(1);
+                                return true;
+                            }
+                            return false;
+                        }
+                        let date_key = format_date_key(
+                            st.cal_selected_year,
+                            st.cal_selected_month,
+                            st.cal_selected_day,
+                        );
+                        let count = st.daily_log.entries_for_date(&date_key).len();
+                        let max_scroll = count.saturating_sub(5);
+                        if delta < 0 {
+                            let next = (st.dlog_scroll + 1).min(max_scroll);
+                            if next != st.dlog_scroll {
+                                st.dlog_scroll = next;
+                                return true;
+                            }
+                        } else if st.dlog_scroll > 0 {
+                            st.dlog_scroll = st.dlog_scroll.saturating_sub(1);
+                            return true;
+                        }
+                        return false;
+                    }
                     let day_count = st
                         .calendar
                         .events
@@ -2388,22 +3412,6 @@ fn paint_flyout(hwnd: HWND) {
                 FlyoutMode::Media => {
                     // Media paints its own vibrant album-art-reactive radial glow
                 }
-                FlyoutMode::Vpn => {
-                    let vpn_col = if st.connectivity.vpn_connected {
-                        tokens.success
-                    } else {
-                        tokens.accent
-                    };
-                    paint_ambient_glow(&rt, w, h, 42.0, 34.0, vpn_col, 0.22, tokens.is_dark);
-                }
-                FlyoutMode::Notifications => {
-                    let n_col = if st.notifications.do_not_disturb {
-                        tokens.warning
-                    } else {
-                        tokens.accent
-                    };
-                    paint_ambient_glow(&rt, w, h, 46.0, 34.0, n_col, 0.20, tokens.is_dark);
-                }
                 _ => {
                     paint_ambient_glow(&rt, w, h, 44.0, 36.0, tokens.accent, 0.19, tokens.is_dark);
                 }
@@ -2416,7 +3424,18 @@ fn paint_flyout(hwnd: HWND) {
                 FlyoutMode::Vpn => paint_vpn_popover(&rt, st),
                 FlyoutMode::Battery => paint_battery_popover(&rt, st),
                 FlyoutMode::Media => paint_media_popover(&rt, st),
-                FlyoutMode::Calendar => paint_calendar(&rt, st),
+                FlyoutMode::Calendar => {
+                    paint_calendar(&rt, st);
+                    let right_top_y = paint_cal_right_tabs(&rt, st, CAL_PANEL_W_DIP as f32);
+                    match st.cal_right_tab {
+                        CalRightTab::DailyLog => {
+                            paint_daily_log_panel(&rt, st, CAL_PANEL_W_DIP as f32, right_top_y);
+                        }
+                        CalRightTab::Todo => {
+                            paint_todo_panel(&rt, st, CAL_PANEL_W_DIP as f32, right_top_y);
+                        }
+                    }
+                }
                 FlyoutMode::Notifications => paint_notifications(&rt, st),
                 FlyoutMode::AudioMixer => paint_audio_mixer(&rt, st),
                 FlyoutMode::Language => paint_language_popover(&rt, st),
@@ -2427,6 +3446,27 @@ fn paint_flyout(hwnd: HWND) {
             st.hovered_hit = st
                 .mouse_pos
                 .and_then(|(mx, my)| st.hits.iter().position(|(r, _)| in_rect(mx, my, *r)));
+
+            // Paint crisp Fluent keyboard focus ring when navigating with Tab / Arrow keys
+            if let Some(fidx) = st.kbd_focus_hit {
+                if let Some((r, _)) = st.hits.get(fidx) {
+                    if let Ok(focus_br) = rt.CreateSolidColorBrush(&to_d2d_color(tokens.accent), None) {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: r.0 + 1.0,
+                                top: r.1 + 1.0,
+                                right: r.2 - 1.0,
+                                bottom: r.3 - 1.0,
+                            },
+                            radiusX: 7.0,
+                            radiusY: 7.0,
+                        };
+                        rt.DrawRoundedRectangle(&rr, &focus_br, 1.75, None);
+                    }
+                } else {
+                    st.kbd_focus_hit = None;
+                }
+            }
 
             if let Err(err) = rt.EndDraw(None, None) {
                 if err.code() == D2DERR_RECREATE_TARGET {

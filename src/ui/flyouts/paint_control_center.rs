@@ -596,6 +596,12 @@ pub(super) unsafe fn paint_control_center(rt: &ID2D1HwndRenderTarget, st: &mut F
         if let Some(sb) = pal.ts.as_ref() {
             let bat_label = if st.battery.charging {
                 format!("{}% · Charging", st.battery.percent)
+            } else if st.battery.ac_plugged {
+                if st.battery.percent >= 99 {
+                    format!("{}% · Charged", st.battery.percent)
+                } else {
+                    format!("{}% · Plugged in", st.battery.percent)
+                }
             } else {
                 format!("{}%", st.battery.percent)
             };
@@ -666,6 +672,12 @@ pub(super) unsafe fn paint_battery_popover(rt: &ID2D1HwndRenderTarget, st: &mut 
 
     let status_sub = if st.battery.charging {
         "Plugged in · Charging".to_string()
+    } else if st.battery.ac_plugged {
+        if st.battery.percent >= 99 {
+            "Fully Charged".to_string()
+        } else {
+            "Plugged in · Not Charging".to_string()
+        }
     } else if let Some(secs) = st.battery.life_time_secs {
         let hrs = secs / 3600;
         let mins = (secs % 3600) / 60;
@@ -753,18 +765,47 @@ pub(super) unsafe fn paint_battery_popover(rt: &ID2D1HwndRenderTarget, st: &mut 
                     bottom: es_r.bottom,
                 },
             );
-            draw_text(
-                rt,
-                "Energy Saver",
-                &st.title_fmt,
-                pb,
-                D2D_RECT_F {
-                    left: pad + 34.0,
-                    top: es_top,
-                    right: es_btn.0 - 8.0,
-                    bottom: es_r.bottom,
-                },
-            );
+            if st.energy_saver_ac_blocked {
+                draw_text(
+                    rt,
+                    "Energy Saver",
+                    &st.title_fmt,
+                    pb,
+                    D2D_RECT_F {
+                        left: pad + 34.0,
+                        top: es_top + 4.0,
+                        right: es_btn.0 - 8.0,
+                        bottom: es_top + 22.0,
+                    },
+                );
+                if let Some(sb) = pal.ts.as_ref() {
+                    draw_text(
+                        rt,
+                        "Unavailable while plugged in",
+                        &st.sub_fmt,
+                        sb,
+                        D2D_RECT_F {
+                            left: pad + 34.0,
+                            top: es_top + 21.0,
+                            right: es_btn.0 - 8.0,
+                            bottom: es_r.bottom - 2.0,
+                        },
+                    );
+                }
+            } else {
+                draw_text(
+                    rt,
+                    "Energy Saver",
+                    &st.title_fmt,
+                    pb,
+                    D2D_RECT_F {
+                        left: pad + 34.0,
+                        top: es_top,
+                        right: es_btn.0 - 8.0,
+                        bottom: es_r.bottom,
+                    },
+                );
+            }
         }
     }
 
@@ -1046,6 +1087,141 @@ pub(super) unsafe fn paint_audio_mixer(rt: &ID2D1HwndRenderTarget, st: &mut Flyo
         }
     }
     y += 6.0;
+
+    // Section 1b: Microphone Mute & Input Device
+    {
+        let mic_hdr_label = if st.audio_mixer.mic_in_use {
+            let app = st
+                .audio_mixer
+                .mic_active_apps
+                .first()
+                .map(String::as_str)
+                .unwrap_or("App");
+            format!("Microphone · In use ({app})")
+        } else {
+            "Microphone".to_string()
+        };
+        if let Some(sb) = pal.ts.as_ref() {
+            unsafe {
+                draw_text(
+                    rt,
+                    &mic_hdr_label,
+                    &st.sub_fmt,
+                    sb,
+                    D2D_RECT_F {
+                        left: pad + 2.0,
+                        top: y,
+                        right: w - pad - 92.0,
+                        bottom: y + 22.0,
+                    },
+                );
+            }
+        }
+        // Quick Mic Mute toggle pill on the right of the header
+        let mute_r = (w - pad - 88.0, y, w - pad, y + 22.0);
+        let mute_idx = st.hits.len();
+        st.hits.push((mute_r, HitId::ToggleMicMute));
+        let mute_rect = D2D_RECT_F {
+            left: mute_r.0,
+            top: mute_r.1,
+            right: mute_r.2,
+            bottom: mute_r.3,
+        };
+        let mic_muted = st.audio_mixer.mic_muted;
+        let mute_bg = if mic_muted {
+            pal.accent.as_ref()
+        } else if st.hovered_hit == Some(mute_idx) {
+            pal.hover.as_ref()
+        } else {
+            pal.card.as_ref()
+        };
+        unsafe {
+            draw_card(rt, mute_rect, mute_bg, pal.border.as_ref());
+            if let Some(pb) = if mic_muted {
+                pal.accent_fg.as_ref().or(pal.tp.as_ref())
+            } else {
+                pal.tp.as_ref()
+            } {
+                draw_text(
+                    rt,
+                    if mic_muted { "Mic Muted" } else { "Mute Mic" },
+                    &st.center_fmt,
+                    pb,
+                    mute_rect,
+                );
+            }
+        }
+        y += 26.0;
+
+        let inputs: Vec<_> = st.audio_mixer.inputs.iter().take(2).cloned().collect();
+        for dev in &inputs {
+            let row_h = 28.0;
+            let row_r = (pad, y, w - pad, y + row_h);
+            let idx = st.hits.len();
+            st.hits.push((row_r, HitId::SelectAudioInput(dev.id.clone())));
+            let rect = D2D_RECT_F {
+                left: row_r.0,
+                top: row_r.1,
+                right: row_r.2,
+                bottom: row_r.3,
+            };
+            let bg = if dev.is_default {
+                pal.accent.as_ref()
+            } else if st.hovered_hit == Some(idx) {
+                pal.hover.as_ref()
+            } else {
+                pal.card.as_ref()
+            };
+            unsafe {
+                draw_card(rt, rect, bg, pal.border.as_ref());
+                if let Some(pb) = if dev.is_default {
+                    pal.accent_fg.as_ref().or(pal.tp.as_ref())
+                } else {
+                    pal.tp.as_ref()
+                } {
+                    draw_fluent_glyph(
+                        rt,
+                        &st.icon_sm,
+                        pb,
+                        if dev.is_default { GLYPH_CHECK } else { '\u{E720}' },
+                        D2D_RECT_F {
+                            left: pad + 8.0,
+                            top: y,
+                            right: pad + 26.0,
+                            bottom: y + row_h,
+                        },
+                    );
+                    draw_text(
+                        rt,
+                        &dev.name,
+                        &st.sub_fmt,
+                        pb,
+                        D2D_RECT_F {
+                            left: pad + 30.0,
+                            top: y,
+                            right: w - pad - 10.0,
+                            bottom: y + row_h,
+                        },
+                    );
+                }
+            }
+            y += row_h + 4.0;
+        }
+
+        y += 3.0;
+        if let Some(bb) = pal.border.as_ref() {
+            unsafe {
+                rt.DrawLine(
+                    D2D_POINT_2F { x: pad, y },
+                    D2D_POINT_2F { x: w - pad, y },
+                    bb,
+                    1.0,
+                    None,
+                );
+            }
+        }
+        y += 6.0;
+    }
 
     // Section 2: Per-App Volume Mixer
     let footer_top = h - 42.0;

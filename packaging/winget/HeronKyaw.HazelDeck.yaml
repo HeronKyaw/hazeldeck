@@ -1,0 +1,16 @@
+PackageIdentifier: HeronKyaw.HazelDeck
+PackageVersion: 1.1.0
+PackageLocale: en-US
+Publisher: HazelDeck
+PublisherUrl: https://github.com/HeronKyaw/hazeldeck
+PackageName: HazelDeck
+PackageUrl: https://github.com/HeronKyaw/hazeldeck
+License: MIT
+ShortDescription: Near-zero-idle-overhead native Windows 11 desktop shell with macOS/Linux ergonomics.
+Installers:
+  - Architecture: x64
+    InstallerType: inno
+    InstallerUrl: https://github.com/HeronKyaw/hazeldeck/releases/download/v1.1.0/HazelDeck-Setup-1.1.0-x64.exe
+    InstallerSha256: REPLACE_WITH_SHA256
+ManifestType: singleton
+ManifestVersion: 1.6.0

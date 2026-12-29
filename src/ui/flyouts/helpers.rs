@@ -47,38 +47,153 @@ pub(super) fn is_leap_year(y: i32) -> bool {
 }
 
 
-pub(super) fn find_notification_icon_key(
+fn normalize_icon_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_generic_icon_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "app"
+            | "apps"
+            | "desktop"
+            | "client"
+            | "windows"
+            | "microsoft"
+            | "win32"
+            | "win"
+            | "exe"
+            | "lnk"
+            | "url"
+            | "electron"
+            | "squirrel"
+            | "update"
+            | "setup"
+            | "launcher"
+            | "system"
+            | "prod"
+            | "beta"
+            | "stable"
+            | "release"
+            | "main"
+            | "ui"
+            | "gui"
+            | "com"
+            | "org"
+            | "net"
+            | "io"
+            | "ai"
+            | "uwp"
+    )
+}
+
+/// Extracts meaningful normalized app identifier tokens from a notification's `PrimaryId`,
+/// ignoring directory paths, UWP publisher hashes (`_...`), and dynamic `!` activation suffixes.
+fn primary_id_app_tokens(primary_id: &str) -> Vec<String> {
+    let trimmed = primary_id.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    // File path like `C:\Program Files\Mozilla Firefox\firefox.exe` -> only inspect leaf filename.
+    if trimmed.contains('\\') || trimmed.contains('/') {
+        let leaf = trimmed.rsplit(['\\', '/']).next().unwrap_or("");
+        let stem = leaf
+            .strip_suffix(".exe")
+            .or_else(|| leaf.strip_suffix(".EXE"))
+            .or_else(|| leaf.strip_suffix(".lnk"))
+            .or_else(|| leaf.strip_suffix(".LNK"))
+            .unwrap_or(leaf);
+        let tok = normalize_icon_token(stem);
+        if tok.len() >= 3 && !is_generic_icon_token(&tok) {
+            return vec![tok];
+        }
+        return Vec::new();
+    }
+
+    // UWP AUMID (`Microsoft.YourPhone_8wekyb3d8bbwe!App...`) or reverse-DNS (`ai.opencode.desktop`):
+    // drop everything after `!` (activation/handler suffix) and `_` (publisher hash).
+    let before_bang = trimmed.split('!').next().unwrap_or(trimmed);
+    let before_pkg = before_bang.split('_').next().unwrap_or(before_bang);
+    let mut tokens = Vec::new();
+    for seg in before_pkg.split('.') {
+        let tok = normalize_icon_token(seg);
+        if tok.len() >= 3 && !is_generic_icon_token(&tok) && !tokens.contains(&tok) {
+            tokens.push(tok);
+        }
+    }
+    tokens
+}
+
+pub(crate) fn find_notification_icon_key(
     cache: &HashMap<String, IconData>,
     app_name: &str,
     primary_id: &str,
 ) -> Option<String> {
-    let lower_app = app_name.to_ascii_lowercase();
-    let lower_id = primary_id.to_ascii_lowercase();
-    let compact_app = lower_app.replace([' ', '-', '_'], "");
-    if compact_app.len() < 3 || matches!(compact_app.as_str(), "desktop" | "system" | "app") {
+    let compact_app = normalize_icon_token(app_name);
+    let id_tokens = primary_id_app_tokens(primary_id);
+    let app_valid = compact_app.len() >= 3 && !is_generic_icon_token(&compact_app);
+    if !app_valid && id_tokens.is_empty() {
         return None;
     }
 
+    let mut best: Option<(u8, usize, String)> = None;
     for key in cache.keys() {
-        let stem = key
-            .trim_end_matches(".exe")
-            .trim_end_matches(".lnk")
-            .to_ascii_lowercase();
-        let compact_stem = stem.replace([' ', '-', '_'], "");
-        if compact_stem.len() < 3
-            || matches!(compact_stem.as_str(), "desktop" | "update" | "setup" | "app")
-        {
+        let lower_key = key.to_ascii_lowercase();
+        let stem = lower_key
+            .strip_suffix(".exe")
+            .or_else(|| lower_key.strip_suffix(".lnk"))
+            .or_else(|| lower_key.strip_suffix(".url"))
+            .unwrap_or(&lower_key);
+        let compact_stem = normalize_icon_token(stem);
+        if compact_stem.len() < 3 || is_generic_icon_token(&compact_stem) {
             continue;
         }
-        if compact_stem == compact_app
-            || compact_app.contains(&compact_stem)
-            || compact_stem.contains(&compact_app)
-            || (!lower_id.is_empty() && lower_id.contains(&compact_stem))
-        {
-            return Some(key.clone());
+
+        // Tier 0: Exact match against app_name or a parsed PrimaryId segment.
+        let exact_app = app_valid && compact_stem == compact_app;
+        let exact_id = id_tokens.iter().any(|t| t == &compact_stem);
+        let score = if exact_app || exact_id {
+            Some(0u8)
+        } else {
+            // Tier 1: Prefix match only for sufficiently specific stems (e.g. "telegram" <-> "telegramdesktop").
+            let prefix_app = app_valid
+                && compact_app.len() >= 4
+                && compact_stem.len() >= 4
+                && (compact_stem.starts_with(&compact_app)
+                    || compact_app.starts_with(&compact_stem));
+            let prefix_id = compact_stem.len() >= 4
+                && id_tokens.iter().any(|t| {
+                    t.len() >= 4 && (t.starts_with(&compact_stem) || compact_stem.starts_with(t))
+                });
+            if prefix_app || prefix_id {
+                Some(1u8)
+            } else {
+                None
+            }
+        };
+
+        if let Some(tier) = score {
+            let len_diff = if app_valid {
+                compact_stem.len().abs_diff(compact_app.len())
+            } else {
+                compact_stem.len()
+            };
+            let replace = match &best {
+                None => true,
+                Some((b_tier, b_diff, b_key)) => {
+                    (tier, len_diff, key.as_str()) < (*b_tier, *b_diff, b_key.as_str())
+                }
+            };
+            if replace {
+                best = Some((tier, len_diff, key.clone()));
+            }
         }
     }
-    None
+    best.map(|(_, _, k)| k)
 }
 
 pub(super) fn notification_category_icon(app_name: &str, title: &str, primary_id: &str) -> (char, ColorRgba) {
@@ -130,6 +245,8 @@ pub(super) fn notification_category_icon(app_name: &str, title: &str, primary_id
         ('\u{E7FC}', rgb(0.22, 0.62, 0.92)) // Game
     } else if hay.contains("usb") || hay.contains("drive") || hay.contains("bluetooth") {
         ('\u{E88E}', rgb(0.32, 0.64, 0.95)) // Device
+    } else if hay.contains("phone") {
+        ('\u{E8EA}', rgb(0.28, 0.66, 0.96)) // Phone
     } else {
         ('\u{EA8F}', rgb(0.30, 0.62, 0.96)) // Bell
     }

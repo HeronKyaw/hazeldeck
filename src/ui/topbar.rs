@@ -30,7 +30,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer,
     LoadCursorW, MA_NOACTIVATE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowPos, ShowWindow, WM_APP, WM_ERASEBKGND,
+    SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowPos, ShowWindow, WM_APP, WM_ERASEBKGND,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
     WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -52,12 +52,15 @@ use crate::platform::telemetry::{
     format_net_speed_compact, query_battery_status, query_input_language,
 };
 use crate::platform::virtual_desktops::{VirtualDesktopSnapshot, query_virtual_desktops};
+use crate::state::icons::decode_embedded_app_icon;
 use crate::state::ShellState;
 
 use super::anim::{AnimClock, Tween};
 use super::d2d::{D2dContext, draw_fluent_glyph, to_d2d_color};
 use super::dock_menu::{DockContextMenu, MenuAction, MenuEntry};
-use super::icons_vec::{draw_hazeldeck_logo, draw_battery_icon};
+use super::icons_vec::{
+    BatteryPowerState, draw_ac_plug, draw_battery_icon, draw_hazeldeck_logo, draw_lightning_bolt,
+};
 use super::theme::{
     ColorRgba, FluentTokens, apply_dwm_surface_style, extract_album_accent, paint_glass_frame,
 };
@@ -143,7 +146,7 @@ impl TopBarHit {
 fn normalized_right_items(configured: &[TopbarItem]) -> Vec<TopbarItem> {
     let mut out = Vec::with_capacity(9);
     for &item in configured {
-        if !out.contains(&item) {
+        if item != TopbarItem::Todo && !out.contains(&item) {
             out.push(item);
         }
     }
@@ -168,6 +171,7 @@ struct TopBarInstance {
     last_dark: bool,
     last_backdrop: BackdropMode,
     target: Option<ID2D1HwndRenderTarget>,
+    brand_icon: Option<ID2D1Bitmap>,
     art_bitmap: Option<ID2D1Bitmap>,
     art_accent: Option<ColorRgba>,
     art_thumb_hash: u64,
@@ -184,6 +188,8 @@ struct TopBarInstance {
     connectivity: ConnectivityInfo,
     now_playing: NowPlayingInfo,
     notifications: NotificationSnapshot,
+    mic_in_use: bool,
+    mic_muted: bool,
     virtual_desktops: VirtualDesktopSnapshot,
     tiling_workspaces: TilingWorkspaceSnapshot,
     telemetry: SystemTelemetrySampler,
@@ -388,6 +394,7 @@ impl TopBarManager {
                                     last_dark: state.tokens.is_dark,
                                     last_backdrop: state.config.general.backdrop,
                                     target: None,
+                                    brand_icon: None,
                                     art_bitmap: None,
                                     art_accent: None,
                                     art_thumb_hash: 0,
@@ -404,6 +411,8 @@ impl TopBarManager {
                                     connectivity: state.connectivity.clone(),
                                     now_playing: state.now_playing.clone(),
                                     notifications: state.notifications.clone(),
+                                    mic_in_use: state.audio_mixer.mic_in_use,
+                                    mic_muted: state.audio_mixer.mic_muted,
                                     virtual_desktops: virtual_desktops.clone(),
                                     tiling_workspaces: state.tiling_workspaces.clone(),
                                     telemetry: SystemTelemetrySampler::new(),
@@ -458,6 +467,8 @@ impl TopBarManager {
                     inst.connectivity = state.connectivity.clone();
                     inst.now_playing = state.now_playing.clone();
                     inst.notifications = state.notifications.clone();
+                    inst.mic_in_use = state.audio_mixer.mic_in_use;
+                    inst.mic_muted = state.audio_mixer.mic_muted;
                     inst.virtual_desktops = virtual_desktops.clone();
                     inst.tiling_workspaces = state.tiling_workspaces.clone();
                     inst.weather_text = weather_text.clone();
@@ -544,13 +555,7 @@ impl TopBarManager {
                             inst.visible = false;
                         }
                     } else {
-                        let launcher_covers =
-                            super::launcher::LauncherSurface::is_fullscreen_visible_on(&mon.id);
-                        let flags = if launcher_covers {
-                            SWP_NOACTIVATE | SWP_NOZORDER
-                        } else {
-                            SWP_NOACTIVATE | SWP_SHOWWINDOW
-                        };
+                        let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
                         unsafe {
                             let _ = SetWindowPos(
                                 inst.hwnd,
@@ -561,7 +566,7 @@ impl TopBarManager {
                                 height_px,
                                 flags,
                             );
-                            if !inst.visible && !launcher_covers {
+                            if !inst.visible {
                                 let _ = ShowWindow(inst.hwnd, SW_SHOWNOACTIVATE);
                                 inst.visible = true;
                             }
@@ -595,6 +600,7 @@ impl TopBarManager {
             if let Some(shared) = cell.borrow_mut().as_mut() {
                 for inst in shared.instances.values_mut() {
                     inst.target = None;
+                    inst.brand_icon = None;
                     inst.art_bitmap = None;
                     if inst.visible {
                         unsafe {
@@ -1250,11 +1256,11 @@ unsafe extern "system" fn topbar_wndproc(
                             action: MenuAction::OpenSettings,
                         },
                         MenuEntry::Item {
-                            label: "App Launcher".to_string(),
-                            icon: Some('\u{F0E2}'),
+                            label: "Spotlight Search".to_string(),
+                            icon: Some('\u{E721}'),
                             checked: false,
                             destructive: false,
-                            action: MenuAction::ToggleLauncher,
+                            action: MenuAction::ToggleSearch,
                         },
                         MenuEntry::Item {
                             label: "Window Overview".to_string(),
@@ -1504,9 +1510,50 @@ fn paint_topbar(hwnd: HWND) {
                 let r = l + 26.0;
                 inst.hits.push(((l, r), TopBarHit::SystemMenu));
                 draw_btn_bg(TopBarHit::SystemMenu, l, r, false);
-                let logo_brush = accent.as_ref().or(tp.as_ref());
-                if let Some(lb) = logo_brush {
-                    draw_hazeldeck_logo(rt, lb, (l + r) * 0.5, cy, 13.0);
+                if inst.brand_icon.is_none() {
+                    if let Some(icon) = decode_embedded_app_icon(64) {
+                        let props = D2D1_BITMAP_PROPERTIES {
+                            pixelFormat: D2D1_PIXEL_FORMAT {
+                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                            },
+                            dpiX: 96.0,
+                            dpiY: 96.0,
+                        };
+                        let size_u = D2D_SIZE_U {
+                            width: icon.width,
+                            height: icon.height,
+                        };
+                        let pitch = icon.width * 4;
+                        inst.brand_icon = rt
+                            .CreateBitmap(
+                                size_u,
+                                Some(icon.bgra.as_ptr() as *const _),
+                                pitch,
+                                &props,
+                            )
+                            .ok();
+                    }
+                }
+                if let Some(bmp) = inst.brand_icon.as_ref() {
+                    let icon_sz = 18.0_f32;
+                    let ix = (((l + r) * 0.5) - icon_sz * 0.5).round();
+                    let iy = (cy - icon_sz * 0.5).round();
+                    let icon_rect = D2D_RECT_F {
+                        left: ix,
+                        top: iy,
+                        right: ix + icon_sz,
+                        bottom: iy + icon_sz,
+                    };
+                    rt.DrawBitmap(
+                        bmp,
+                        Some(&icon_rect),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                } else if let Some(lb) = accent.as_ref().or(tp.as_ref()) {
+                    draw_hazeldeck_logo(rt, lb, (l + r) * 0.5, cy, 16.0);
                 }
                 cursor_left = r + 2.0;
                 drew_left_item = true;
@@ -1881,6 +1928,9 @@ fn paint_topbar(hwnd: HWND) {
                             cursor_right = l - 3.0;
                         }
                     }
+                    TopbarItem::Todo => {
+                        // To-Do List lives inside the Calendar flyout alongside Daily Log.
+                    }
                     TopbarItem::Notifications => {
                         if inst.cfg.show_notifications {
                             let unread = inst.notifications.unread_count;
@@ -1965,6 +2015,27 @@ fn paint_topbar(hwnd: HWND) {
                                     },
                                 );
                             }
+                            if inst.mic_in_use {
+                                // Live macOS-style microphone privacy indicator dot (amber when active, red if muted)
+                                let dot_col = if inst.mic_muted {
+                                    ColorRgba::from_rgba_u8(0xFF, 0x45, 0x3A, 250)
+                                } else {
+                                    ColorRgba::from_rgba_u8(0xFF, 0x9F, 0x0A, 250)
+                                };
+                                if let Ok(mb) = rt.CreateSolidColorBrush(&to_d2d_color(dot_col), None) {
+                                    rt.FillEllipse(
+                                        &D2D1_ELLIPSE {
+                                            point: D2D_POINT_2F {
+                                                x: cursor_right - 5.5,
+                                                y: 6.5,
+                                            },
+                                            radiusX: 3.0,
+                                            radiusY: 3.0,
+                                        },
+                                        &mb,
+                                    );
+                                }
+                            }
                             cursor_right = l - 2.0;
                         }
                     }
@@ -1996,11 +2067,23 @@ fn paint_topbar(hwnd: HWND) {
                     TopbarItem::Battery => {
                         if inst.cfg.show_battery && inst.battery.has_battery {
                             let style = inst.cfg.battery_style;
+                            let power_state = if inst.battery.charging {
+                                BatteryPowerState::Charging
+                            } else if inst.battery.ac_plugged {
+                                BatteryPowerState::PluggedNotCharging
+                            } else {
+                                BatteryPowerState::Battery
+                            };
+                            let on_ac = power_state != BatteryPowerState::Battery;
                             let bw = match style {
-                                BatteryDisplayStyle::Beside => 58.0,
-                                BatteryDisplayStyle::Inside => 34.0,
-                                BatteryDisplayStyle::IconOnly => 30.0,
-                                BatteryDisplayStyle::PercentOnly => 38.0,
+                                BatteryDisplayStyle::Beside => 60.0,
+                                BatteryDisplayStyle::Inside => {
+                                    if on_ac { 43.0 } else { 34.0 }
+                                }
+                                BatteryDisplayStyle::IconOnly => 31.0,
+                                BatteryDisplayStyle::PercentOnly => {
+                                    if on_ac { 46.0 } else { 38.0 }
+                                }
                             };
                             let l = cursor_right - bw;
                             inst.hits.push(((l, cursor_right), TopBarHit::Battery));
@@ -2008,13 +2091,36 @@ fn paint_topbar(hwnd: HWND) {
                             if let (Some(pb), Some(sb), Some(ab)) =
                                 (tp.as_ref(), ts.as_ref(), accent.as_ref())
                             {
+                                let low_power_col = ColorRgba::from_rgba_u8(245, 188, 28, 255);
+                                let low_power_b = rt
+                                    .CreateSolidColorBrush(&to_d2d_color(low_power_col), None)
+                                    .ok();
+                                let bat_outline_col = if inst.battery.percent <= 20 && !on_ac {
+                                    inst.tokens.danger.with_alpha(0.85)
+                                } else {
+                                    inst.tokens.text_primary.with_alpha(0.48)
+                                };
+                                let bat_outline_b = rt
+                                    .CreateSolidColorBrush(&to_d2d_color(bat_outline_col), None)
+                                    .ok();
+                                let cutout_col = if inst.tokens.is_dark {
+                                    ColorRgba::from_rgba_u8(24, 24, 28, 220)
+                                } else {
+                                    ColorRgba::from_rgba_u8(242, 242, 246, 220)
+                                };
+                                let cutout_b = rt
+                                    .CreateSolidColorBrush(&to_d2d_color(cutout_col), None)
+                                    .ok();
                                 let bat_fill = if inst.battery.charging {
                                     success_b.as_ref().unwrap_or(ab)
-                                } else if inst.battery.percent <= 20 {
+                                } else if inst.battery.energy_saver && !on_ac {
+                                    low_power_b.as_ref().unwrap_or(pb)
+                                } else if inst.battery.percent <= 20 && !on_ac {
                                     danger_b.as_ref().unwrap_or(pb)
                                 } else {
                                     pb
                                 };
+                                let outline_ref = bat_outline_b.as_ref().unwrap_or(pb);
                                 match style {
                                     BatteryDisplayStyle::Beside => {
                                         let pct_u16: Vec<u16> =
@@ -2036,25 +2142,31 @@ fn paint_topbar(hwnd: HWND) {
                                         );
                                         draw_battery_icon(
                                             rt,
-                                            pb,
+                                            outline_ref,
                                             bat_fill,
-                                            l + 36.0,
+                                            pb,
+                                            cutout_b.as_ref(),
+                                            l + 35.0,
                                             cy,
-                                            22.0,
-                                            11.0,
+                                            23.0,
+                                            11.5,
                                             inst.battery.percent,
+                                            power_state,
                                         );
                                     }
                                     BatteryDisplayStyle::IconOnly => {
                                         draw_battery_icon(
                                             rt,
-                                            pb,
+                                            outline_ref,
                                             bat_fill,
+                                            pb,
+                                            cutout_b.as_ref(),
                                             l + 4.0,
                                             cy,
-                                            22.0,
-                                            11.0,
+                                            23.0,
+                                            11.5,
                                             inst.battery.percent,
+                                            power_state,
                                         );
                                     }
                                     BatteryDisplayStyle::PercentOnly => {
@@ -2064,10 +2176,17 @@ fn paint_topbar(hwnd: HWND) {
                                                 .collect();
                                         let txt_b = if inst.battery.charging {
                                             success_b.as_ref().unwrap_or(pb)
-                                        } else if inst.battery.percent <= 20 {
+                                        } else if inst.battery.energy_saver && !on_ac {
+                                            low_power_b.as_ref().unwrap_or(pb)
+                                        } else if inst.battery.percent <= 20 && !on_ac {
                                             danger_b.as_ref().unwrap_or(pb)
                                         } else {
                                             pb
+                                        };
+                                        let text_right = if on_ac {
+                                            cursor_right - 10.0
+                                        } else {
+                                            cursor_right
                                         };
                                         rt.DrawText(
                                             &pct_u16,
@@ -2075,19 +2194,42 @@ fn paint_topbar(hwnd: HWND) {
                                             &D2D_RECT_F {
                                                 left: l,
                                                 top: 0.0,
-                                                right: cursor_right,
+                                                right: text_right,
                                                 bottom: h,
                                             },
                                             txt_b,
                                             D2D1_DRAW_TEXT_OPTIONS_CLIP,
                                             DWRITE_MEASURING_MODE_NATURAL,
                                         );
+                                        match power_state {
+                                            BatteryPowerState::Charging => {
+                                                draw_lightning_bolt(
+                                                    rt,
+                                                    txt_b,
+                                                    None,
+                                                    cursor_right - 5.5,
+                                                    cy,
+                                                    10.5,
+                                                );
+                                            }
+                                            BatteryPowerState::PluggedNotCharging => {
+                                                draw_ac_plug(
+                                                    rt,
+                                                    txt_b,
+                                                    None,
+                                                    cursor_right - 5.5,
+                                                    cy,
+                                                    10.0,
+                                                );
+                                            }
+                                            BatteryPowerState::Battery => {}
+                                        }
                                     }
                                     BatteryDisplayStyle::Inside => {
                                         let cap_w = 24.0;
-                                        let cap_h = 11.5;
+                                        let cap_h = 12.0;
                                         let bx = l + 3.5;
-                                        let by = cy - cap_h * 0.5;
+                                        let by = (cy - cap_h * 0.5).round();
                                         let body_rr = D2D1_ROUNDED_RECT {
                                             rect: D2D_RECT_F {
                                                 left: bx,
@@ -2098,21 +2240,25 @@ fn paint_topbar(hwnd: HWND) {
                                             radiusX: 3.2,
                                             radiusY: 3.2,
                                         };
-                                        // Soft translucent charge fill that harmonizes with the
-                                        // monochrome topbar icons while keeping the number crisp
                                         let fill_frac =
                                             (inst.battery.percent as f32 / 100.0).clamp(0.0, 1.0);
                                         let fill_col = if inst.battery.charging {
                                             inst.tokens.success.with_alpha(if inst.tokens.is_dark {
-                                                0.30
+                                                0.36
                                             } else {
-                                                0.26
+                                                0.30
                                             })
-                                        } else if inst.battery.percent <= 20 {
-                                            inst.tokens.danger.with_alpha(if inst.tokens.is_dark {
-                                                0.38
+                                        } else if inst.battery.energy_saver && !on_ac {
+                                            low_power_col.with_alpha(if inst.tokens.is_dark {
+                                                0.42
                                             } else {
-                                                0.30
+                                                0.36
+                                            })
+                                        } else if inst.battery.percent <= 20 && !on_ac {
+                                            inst.tokens.danger.with_alpha(if inst.tokens.is_dark {
+                                                0.40
+                                            } else {
+                                                0.32
                                             })
                                         } else {
                                             inst.tokens.text_primary.with_alpha(
@@ -2138,24 +2284,22 @@ fn paint_topbar(hwnd: HWND) {
                                                 rt.FillRoundedRectangle(&fill_rr, &fb);
                                             }
                                         }
-                                        // Crisp monochrome outline & terminal nub matching neighbor icons
-                                        let stroke_col = if inst.battery.percent <= 20
-                                            && !inst.battery.charging
-                                        {
-                                            inst.tokens.danger
+                                        // Softer macOS-style outline & terminal nub
+                                        let stroke_col = if inst.battery.percent <= 20 && !on_ac {
+                                            inst.tokens.danger.with_alpha(0.85)
                                         } else {
-                                            inst.tokens.text_primary.with_alpha(0.86)
+                                            inst.tokens.text_primary.with_alpha(0.48)
                                         };
                                         if let Ok(stroke_b) = rt.CreateSolidColorBrush(
                                             &to_d2d_color(stroke_col),
                                             None,
                                         ) {
-                                            rt.DrawRoundedRectangle(&body_rr, &stroke_b, 1.25, None);
+                                            rt.DrawRoundedRectangle(&body_rr, &stroke_b, 1.15, None);
                                             let nub_rr = D2D1_ROUNDED_RECT {
                                                 rect: D2D_RECT_F {
-                                                    left: bx + cap_w + 1.2,
+                                                    left: bx + cap_w + 1.0,
                                                     top: cy - 2.2,
-                                                    right: bx + cap_w + 3.0,
+                                                    right: bx + cap_w + 2.8,
                                                     bottom: cy + 2.2,
                                                 },
                                                 radiusX: 0.9,
@@ -2163,18 +2307,42 @@ fn paint_topbar(hwnd: HWND) {
                                             };
                                             rt.FillRoundedRectangle(&nub_rr, &stroke_b);
                                         }
-                                        // Crisp monochrome percentage number centered inside
+                                        // Crisp monochrome percentage number optically centered inside
                                         let num_u16: Vec<u16> = format!("{}", inst.battery.percent)
                                             .encode_utf16()
                                             .collect();
+                                        let num_rect = D2D_RECT_F {
+                                            left: body_rr.rect.left,
+                                            top: body_rr.rect.top - 0.4,
+                                            right: body_rr.rect.right,
+                                            bottom: body_rr.rect.bottom - 0.4,
+                                        };
                                         rt.DrawText(
                                             &num_u16,
                                             &badge_fmt,
-                                            &body_rr.rect,
+                                            &num_rect,
                                             pb,
                                             D2D1_DRAW_TEXT_OPTIONS_CLIP,
                                             DWRITE_MEASURING_MODE_NATURAL,
                                         );
+                                        // Companion bolt / plug indicator beside the nub when on AC
+                                        let ac_cx = bx + cap_w + 7.5;
+                                        match power_state {
+                                            BatteryPowerState::Charging => {
+                                                draw_lightning_bolt(
+                                                    rt,
+                                                    success_b.as_ref().unwrap_or(pb),
+                                                    None,
+                                                    ac_cx,
+                                                    cy,
+                                                    10.5,
+                                                );
+                                            }
+                                            BatteryPowerState::PluggedNotCharging => {
+                                                draw_ac_plug(rt, pb, None, ac_cx, cy, 10.0);
+                                            }
+                                            BatteryPowerState::Battery => {}
+                                        }
                                     }
                                 }
                             }
@@ -2590,6 +2758,7 @@ fn paint_topbar(hwnd: HWND) {
                 if err.code() == D2DERR_RECREATE_TARGET {
                     warn!("TopBar D2D target lost; recreating immediately");
                     inst.target = None;
+                    inst.brand_icon = None;
                     inst.art_bitmap = None;
                     let _ = InvalidateRect(hwnd, None, false);
                 }

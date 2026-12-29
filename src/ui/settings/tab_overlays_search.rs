@@ -1,5 +1,5 @@
 use crate::config::{
-    Config, FileIndexProvider, HudPosition, LauncherStyle, OverviewHotCorner, ScreenshotFormat,
+    Config, FileIndexProvider, HudPosition, OverviewHotCorner, ScreenshotFormat,
 };
 use crate::index::everything::is_everything_running;
 
@@ -73,7 +73,7 @@ pub(super) fn build_sections(cfg: &Config) -> Vec<SettingsSection> {
             ],
         },
         SettingsSection {
-            title: "LAUNCHER, SWITCHER & OVERVIEW".to_string(),
+            title: "SWITCHER & OVERVIEW".to_string(),
             rows: vec![
                 SettingRow {
                     key: "switcher.enabled",
@@ -124,35 +124,207 @@ pub(super) fn build_sections(cfg: &Config) -> Vec<SettingsSection> {
                     },
                 },
                 SettingRow {
-                    key: "launcher.style",
-                    icon: '\u{E80A}',
-                    label: "App Launcher Style",
-                    desc: "Choose fullscreen glass grid or compact floating modal",
-                    keywords: "launchpad launcher grid floating fullscreen",
-                    control: SettingControl::Segmented {
-                        options: &["Fullscreen", "Floating"],
-                        width_dip: 168.0,
-                        get: |c| match c.launcher.style {
-                            LauncherStyle::Fullscreen => 0,
-                            LauncherStyle::Floating => 1,
-                        },
-                        set: |c, idx| {
-                            c.launcher.style = match idx {
-                                1 => LauncherStyle::Floating,
-                                _ => LauncherStyle::Fullscreen,
-                            };
-                        },
-                    },
-                },
-                SettingRow {
                     key: "hotkeys.replace_win_key",
-                    icon: '\u{E756}',
-                    label: "Windows Key Opens Launcher",
-                    desc: "Tap Win to open Launcher (preserves Win+D, Win+E, etc.)",
-                    keywords: "start menu win key hotkey shortcut",
+                    icon: '\u{E721}',
+                    label: "Windows Key Opens Spotlight",
+                    desc: "Tap Win to open Spotlight Search (preserves Win+D, Win+E, etc.)",
+                    keywords: "start menu win key hotkey shortcut spotlight search",
                     control: SettingControl::Switch {
                         get: |c| c.hotkeys.replace_win_key,
                         toggle: |c| c.hotkeys.replace_win_key = !c.hotkeys.replace_win_key,
+                    },
+                },
+            ],
+        },
+        SettingsSection {
+            title: "WINDOW SNAPPING & HOTKEYS".to_string(),
+            rows: vec![
+                SettingRow {
+                    key: "hotkeys.snap_drag_zones",
+                    icon: '\u{E740}',
+                    label: "Drag-to-Edge Snap Zones",
+                    desc: "Release a dragged window at a screen edge or corner to snap it",
+                    keywords: "snap drag edge corner zones tiling windows",
+                    control: SettingControl::Switch {
+                        get: |c| c.hotkeys.snap_drag_zones,
+                        toggle: |c| c.hotkeys.snap_drag_zones = !c.hotkeys.snap_drag_zones,
+                    },
+                },
+                SettingRow {
+                    key: "hotkeys.snap_gap_dip",
+                    icon: '\u{E744}',
+                    label: "Snapped Window Gap",
+                    desc: "Outer and inner spacing in DIPs between snapped windows",
+                    keywords: "snap gap padding margin tiling",
+                    control: SettingControl::Stepper {
+                        format: |c| format!("{} px", c.hotkeys.snap_gap_dip),
+                        dec: |c| c.hotkeys.snap_gap_dip = c.hotkeys.snap_gap_dip.saturating_sub(2),
+                        inc: |c| c.hotkeys.snap_gap_dip = (c.hotkeys.snap_gap_dip + 2).min(32),
+                    },
+                },
+                SettingRow {
+                    key: "hotkeys.search",
+                    icon: '\u{E721}',
+                    label: "Spotlight Search Hotkey",
+                    desc: "Global shortcut to toggle Spotlight Search",
+                    keywords: "hotkey shortcut keybind spotlight search",
+                    control: SettingControl::Hotkey {
+                        get: |c| c.hotkeys.search.clone(),
+                        set: |c, v| c.hotkeys.search = v,
+                    },
+                },
+                SettingRow {
+                    key: "hotkeys.overview",
+                    icon: '\u{E7C4}',
+                    label: "Window Overview Hotkey",
+                    desc: "Global shortcut to toggle Mission Control window overview",
+                    keywords: "hotkey shortcut keybind overview mission control",
+                    control: SettingControl::Hotkey {
+                        get: |c| c.hotkeys.overview.clone(),
+                        set: |c, v| c.hotkeys.overview = v,
+                    },
+                },
+                SettingRow {
+                    key: "hotkeys.snap_left",
+                    icon: '\u{E72B}',
+                    label: "Snap Left (Half / 2/3 / 1/3)",
+                    desc: "Press repeatedly to cycle Left Half → Two-Thirds → Third",
+                    keywords: "hotkey snap left half third",
+                    control: SettingControl::Hotkey {
+                        get: |c| c.hotkeys.snap_left.clone(),
+                        set: |c, v| c.hotkeys.snap_left = v,
+                    },
+                },
+                SettingRow {
+                    key: "hotkeys.snap_right",
+                    icon: '\u{E72A}',
+                    label: "Snap Right (Half / 2/3 / 1/3)",
+                    desc: "Press repeatedly to cycle Right Half → Two-Thirds → Third",
+                    keywords: "hotkey snap right half third",
+                    control: SettingControl::Hotkey {
+                        get: |c| c.hotkeys.snap_right.clone(),
+                        set: |c, v| c.hotkeys.snap_right = v,
+                    },
+                },
+                SettingRow {
+                    key: "hotkeys.snap_up",
+                    icon: '\u{E74A}',
+                    label: "Snap Maximize",
+                    desc: "Fill monitor work area respecting snap gap",
+                    keywords: "hotkey snap maximize up",
+                    control: SettingControl::Hotkey {
+                        get: |c| c.hotkeys.snap_up.clone(),
+                        set: |c, v| c.hotkeys.snap_up = v,
+                    },
+                },
+                SettingRow {
+                    key: "hotkeys.snap_down",
+                    icon: '\u{E74B}',
+                    label: "Snap Bottom Half",
+                    desc: "Tile active window to the bottom half",
+                    keywords: "hotkey snap bottom down",
+                    control: SettingControl::Hotkey {
+                        get: |c| c.hotkeys.snap_down.clone(),
+                        set: |c, v| c.hotkeys.snap_down = v,
+                    },
+                },
+                SettingRow {
+                    key: "hotkeys.snap_center",
+                    icon: '\u{E73F}',
+                    label: "Snap Center / Center Third",
+                    desc: "Press repeatedly to toggle Center and Center Third",
+                    keywords: "hotkey snap center third",
+                    control: SettingControl::Hotkey {
+                        get: |c| c.hotkeys.snap_center.clone(),
+                        set: |c, v| c.hotkeys.snap_center = v,
+                    },
+                },
+                SettingRow {
+                    key: "hotkeys.snap_top_left",
+                    icon: '\u{E744}',
+                    label: "Snap Top-Left Quarter",
+                    desc: "Tile active window to the top-left quadrant",
+                    keywords: "hotkey snap quarter top left",
+                    control: SettingControl::Hotkey {
+                        get: |c| c.hotkeys.snap_top_left.clone(),
+                        set: |c, v| c.hotkeys.snap_top_left = v,
+                    },
+                },
+                SettingRow {
+                    key: "hotkeys.snap_top_right",
+                    icon: '\u{E744}',
+                    label: "Snap Top-Right Quarter",
+                    desc: "Tile active window to the top-right quadrant",
+                    keywords: "hotkey snap quarter top right",
+                    control: SettingControl::Hotkey {
+                        get: |c| c.hotkeys.snap_top_right.clone(),
+                        set: |c, v| c.hotkeys.snap_top_right = v,
+                    },
+                },
+                SettingRow {
+                    key: "hotkeys.snap_bottom_left",
+                    icon: '\u{E744}',
+                    label: "Snap Bottom-Left Quarter",
+                    desc: "Tile active window to the bottom-left quadrant",
+                    keywords: "hotkey snap quarter bottom left",
+                    control: SettingControl::Hotkey {
+                        get: |c| c.hotkeys.snap_bottom_left.clone(),
+                        set: |c, v| c.hotkeys.snap_bottom_left = v,
+                    },
+                },
+                SettingRow {
+                    key: "hotkeys.snap_bottom_right",
+                    icon: '\u{E744}',
+                    label: "Snap Bottom-Right Quarter",
+                    desc: "Tile active window to the bottom-right quadrant",
+                    keywords: "hotkey snap quarter bottom right",
+                    control: SettingControl::Hotkey {
+                        get: |c| c.hotkeys.snap_bottom_right.clone(),
+                        set: |c, v| c.hotkeys.snap_bottom_right = v,
+                    },
+                },
+                SettingRow {
+                    key: "hotkeys.snap_restore",
+                    icon: '\u{E7A7}',
+                    label: "Restore Pre-Snap Window",
+                    desc: "Return the foreground window to its size before snapping",
+                    keywords: "hotkey snap restore undo size",
+                    control: SettingControl::Hotkey {
+                        get: |c| c.hotkeys.snap_restore.clone(),
+                        set: |c, v| c.hotkeys.snap_restore = v,
+                    },
+                },
+                SettingRow {
+                    key: "hotkeys.snap_next_monitor",
+                    icon: '\u{E7F4}',
+                    label: "Throw Window to Next Monitor",
+                    desc: "Move active window to the display on the right",
+                    keywords: "hotkey monitor throw move next display",
+                    control: SettingControl::Hotkey {
+                        get: |c| c.hotkeys.snap_next_monitor.clone(),
+                        set: |c, v| c.hotkeys.snap_next_monitor = v,
+                    },
+                },
+                SettingRow {
+                    key: "hotkeys.snap_prev_monitor",
+                    icon: '\u{E7F4}',
+                    label: "Throw Window to Previous Monitor",
+                    desc: "Move active window to the display on the left",
+                    keywords: "hotkey monitor throw move prev display",
+                    control: SettingControl::Hotkey {
+                        get: |c| c.hotkeys.snap_prev_monitor.clone(),
+                        set: |c, v| c.hotkeys.snap_prev_monitor = v,
+                    },
+                },
+                SettingRow {
+                    key: "hotkeys.recovery",
+                    icon: '\u{E7BA}',
+                    label: "Emergency Taskbar Recovery",
+                    desc: "Always restores stock Windows taskbar and resets AppBars",
+                    keywords: "hotkey recovery emergency taskbar restore",
+                    control: SettingControl::Hotkey {
+                        get: |c| c.hotkeys.recovery.clone(),
+                        set: |c, v| c.hotkeys.recovery = v,
                     },
                 },
             ],
@@ -248,9 +420,14 @@ pub(super) fn build_sections(cfg: &Config) -> Vec<SettingsSection> {
                     keywords: "everything ipc status",
                     control: SettingControl::Readout {
                         value: ipc_status,
-                        highlight_warning: cfg.search.file_index.provider
+                        tone: if cfg.search.file_index.provider
                             == FileIndexProvider::EverythingSdk
-                            && !everything_alive,
+                            && !everything_alive
+                        {
+                            super::model::ReadoutTone::Warning
+                        } else {
+                            super::model::ReadoutTone::Success
+                        },
                     },
                 },
             ],
@@ -316,6 +493,19 @@ pub(super) fn build_sections(cfg: &Config) -> Vec<SettingsSection> {
                     },
                 },
                 SettingRow {
+                    key: "screenshot.record_system_audio",
+                    icon: '\u{E767}',
+                    label: "Record System Audio (MP4)",
+                    desc: "Capture desktop audio via WASAPI loopback during screen recordings",
+                    keywords: "audio sound loopback record mp4 video screen recording",
+                    control: SettingControl::Switch {
+                        get: |c| c.screenshot.record_system_audio,
+                        toggle: |c| {
+                            c.screenshot.record_system_audio = !c.screenshot.record_system_audio
+                        },
+                    },
+                },
+                SettingRow {
                     key: "screenshot.clipboard",
                     icon: '\u{E8C8}',
                     label: "Auto-Copy to Clipboard",
@@ -360,7 +550,6 @@ pub(super) fn reset_defaults(cfg: &mut Config) -> &'static str {
     cfg.hud = def.hud;
     cfg.switcher = def.switcher;
     cfg.overview = def.overview;
-    cfg.launcher.style = def.launcher.style;
     cfg.hotkeys.replace_win_key = def.hotkeys.replace_win_key;
     cfg.search = def.search;
     cfg.screenshot = def.screenshot;

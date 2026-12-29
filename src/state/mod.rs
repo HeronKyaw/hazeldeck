@@ -7,7 +7,9 @@ use std::collections::{HashMap, HashSet};
 use tracing::debug;
 
 use crate::config::Config;
+use crate::daily_log::DailyLogStore;
 use crate::index::IndexedApp;
+use crate::todo::TodoStore;
 use crate::ipc::{
     AudioMixerSnapshot, CalendarSnapshot, ConnectivityInfo, IconRequest, MediaEvent,
     NotificationSnapshot, NowPlayingInfo, PlatformEvent, ShellEvent, SystemThemeSnapshot,
@@ -45,6 +47,8 @@ pub struct ShellState {
     pub connectivity: ConnectivityInfo,
     pub notifications: NotificationSnapshot,
     pub calendar: CalendarSnapshot,
+    pub daily_log: DailyLogStore,
+    pub todo: TodoStore,
     acknowledged_notif_ids: HashSet<i64>,
     pub audio_mixer: AudioMixerSnapshot,
     pub tiling_workspaces: TilingWorkspaceSnapshot,
@@ -79,6 +83,8 @@ impl ShellState {
             connectivity: ConnectivityInfo::default(),
             notifications: NotificationSnapshot::default(),
             calendar: CalendarSnapshot::default(),
+            daily_log: DailyLogStore::default(),
+            todo: TodoStore::default(),
             acknowledged_notif_ids: HashSet::new(),
             audio_mixer: AudioMixerSnapshot::default(),
             tiling_workspaces: TilingWorkspaceSnapshot::default(),
@@ -206,7 +212,6 @@ impl ShellState {
                     .union(UiInvalidation::TOPBAR)
                     .union(UiInvalidation::DOCK)
                     .union(UiInvalidation::HUD)
-                    .union(UiInvalidation::LAUNCHER)
             }
             ShellEvent::Platform(PlatformEvent::MonitorsChanged) => {
                 self.monitors = enumerate_monitors();
@@ -214,7 +219,6 @@ impl ShellState {
                     .union(UiInvalidation::TOPBAR)
                     .union(UiInvalidation::DOCK)
                     .union(UiInvalidation::HUD)
-                    .union(UiInvalidation::LAUNCHER)
             }
             ShellEvent::Platform(PlatformEvent::ThemeChanged(snapshot)) => {
                 if *snapshot != self.system_theme {
@@ -228,7 +232,6 @@ impl ShellState {
                         .union(UiInvalidation::TOPBAR)
                         .union(UiInvalidation::DOCK)
                         .union(UiInvalidation::HUD)
-                        .union(UiInvalidation::LAUNCHER)
                 } else {
                     UiInvalidation::NONE
                 }
@@ -236,18 +239,17 @@ impl ShellState {
             ShellEvent::Window(win_ev) => self.apply_window_event(win_ev),
             ShellEvent::AppIndexUpdated(apps) => {
                 self.indexed_apps = apps.clone();
-                // Pre-warm Page 1 (first 24) Launcher app icons in the background
-                // so the very first App Launcher open renders crisp icons immediately.
+                // Pre-warm top app icons in the background so Spotlight renders crisp icons immediately.
                 let preload_paths: Vec<String> = self
                     .indexed_apps
                     .iter()
-                    .take(24)
+                    .take(16)
                     .map(|a| a.path.clone())
                     .collect();
                 for path in preload_paths {
                     self.request_icon_for_path(&path);
                 }
-                UiInvalidation::LAUNCHER
+                UiInvalidation::SEARCH
             }
             ShellEvent::NowPlayingChanged(np) => {
                 self.now_playing = np.clone();
@@ -274,8 +276,14 @@ impl ShellState {
                 UiInvalidation::NONE
             }
             ShellEvent::AudioMixerChanged(mixer) => {
+                let topbar_changed = self.audio_mixer.mic_in_use != mixer.mic_in_use
+                    || self.audio_mixer.mic_muted != mixer.mic_muted;
                 self.audio_mixer = mixer.clone();
-                UiInvalidation::NONE
+                if topbar_changed {
+                    UiInvalidation::TOPBAR
+                } else {
+                    UiInvalidation::NONE
+                }
             }
             ShellEvent::TilingWorkspacesChanged(ws) => {
                 self.tiling_workspaces = ws.clone();
@@ -283,9 +291,7 @@ impl ShellState {
             }
             ShellEvent::IconReady(icon) => {
                 self.icons.insert(icon.clone());
-                UiInvalidation::DOCK
-                    .union(UiInvalidation::SWITCHER)
-                    .union(UiInvalidation::LAUNCHER)
+                UiInvalidation::DOCK.union(UiInvalidation::SWITCHER)
             }
             ShellEvent::Media(MediaEvent::VolumeChanged { level, muted, .. }) => {
                 self.audio = AudioState {

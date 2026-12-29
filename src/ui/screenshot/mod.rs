@@ -666,6 +666,7 @@ fn start_screen_recording(
         width,
         height,
         cfg.include_cursor,
+        cfg.record_system_audio,
         save_dir,
     ) {
         Ok(r) => r,

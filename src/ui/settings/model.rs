@@ -2,8 +2,8 @@ use crate::config::{Config, NotificationPosition};
 
 use super::super::components::ButtonTone;
 use super::{
-    tab_appearance, tab_dock, tab_general, tab_notifications, tab_overlays_search, tab_taskbar,
-    tab_topbar,
+    tab_appearance, tab_daily_log, tab_dock, tab_general, tab_notifications, tab_overlays_search,
+    tab_taskbar, tab_topbar,
 };
 
 pub(super) const ROW_H_DIP: f32 = 54.0;
@@ -51,7 +51,11 @@ impl SidebarGroup {
                 SettingsTab::Dock,
                 SettingsTab::SearchAndOverlays,
             ],
-            Self::Integrations => &[SettingsTab::Calendar, SettingsTab::Notifications],
+            Self::Integrations => &[
+                SettingsTab::Calendar,
+                SettingsTab::DailyLog,
+                SettingsTab::Notifications,
+            ],
             Self::System => &[SettingsTab::TaskbarCutover],
         }
     }
@@ -65,18 +69,20 @@ pub(super) enum SettingsTab {
     Dock,
     SearchAndOverlays,
     Calendar,
+    DailyLog,
     Notifications,
     TaskbarCutover,
 }
 
 impl SettingsTab {
-    pub(super) const ALL: [Self; 8] = [
+    pub(super) const ALL: [Self; 9] = [
         Self::General,
         Self::Appearance,
         Self::TopBar,
         Self::Dock,
         Self::SearchAndOverlays,
         Self::Calendar,
+        Self::DailyLog,
         Self::Notifications,
         Self::TaskbarCutover,
     ];
@@ -89,6 +95,7 @@ impl SettingsTab {
             Self::Dock => "Dock",
             Self::SearchAndOverlays => "Search & Overlays",
             Self::Calendar => "Calendar",
+            Self::DailyLog => "Daily Log",
             Self::Notifications => "Notifications",
             Self::TaskbarCutover => "Taskbar",
         }
@@ -100,8 +107,9 @@ impl SettingsTab {
             Self::Appearance => "Visual presets, glass material, opacity, and corner geometry",
             Self::TopBar => "Bar placement, height, status pills, and opt-in telemetry",
             Self::Dock => "Edge anchor, icon sizing, spacing, magnification, and auto-hide",
-            Self::SearchAndOverlays => "Spotlight search, HUD, Switcher, Overview, and Launcher",
+            Self::SearchAndOverlays => "Spotlight search, HUD, Switcher, Overview, and Screenshots",
             Self::Calendar => "Connect Google, Outlook, Apple iCloud, or local .ics feeds",
+            Self::DailyLog => "Track daily tasks by time range or duration with a daily working-hour goal",
             Self::Notifications => "Native HazelDeck toast banners, placement grid, and timing",
             Self::TaskbarCutover => "Windows taskbar cutover safety latch and instant recovery",
         }
@@ -115,6 +123,7 @@ impl SettingsTab {
             Self::Dock => '\u{E737}',
             Self::SearchAndOverlays => '\u{E721}',
             Self::Calendar => '\u{E787}',
+            Self::DailyLog => '\u{E70B}',
             Self::Notifications => '\u{EA8F}',
             Self::TaskbarCutover => '\u{E7F4}',
         }
@@ -148,7 +157,20 @@ pub(super) enum ActionKind {
     PreviewNotificationToast,
     RestoreTaskbarNow,
     OpenConfigFile,
+    OpenDailyLogFile,
     OpenLogsFolder,
+    CheckForUpdates,
+    ExportDiagnostics,
+    BackupConfig,
+    ResetAllSettings,
+    ShowWelcomeGuide,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadoutTone {
+    Neutral,
+    Success,
+    Warning,
 }
 
 pub(super) enum SettingControl {
@@ -179,11 +201,59 @@ pub(super) enum SettingControl {
     },
     Readout {
         value: String,
-        highlight_warning: bool,
+        tone: ReadoutTone,
+    },
+    Hotkey {
+        get: fn(&Config) -> String,
+        set: fn(&mut Config, String),
     },
     PositionGrid {
         selected: NotificationPosition,
     },
+}
+
+/// Returns all configured `(row_key, display_label, spec)` bindings for conflict detection.
+pub(super) fn all_hotkey_bindings(cfg: &Config) -> Vec<(&'static str, &'static str, &str)> {
+    vec![
+        ("hotkeys.search", "Spotlight Search", cfg.hotkeys.search.as_str()),
+        ("hotkeys.overview", "Window Overview", cfg.hotkeys.overview.as_str()),
+        (
+            "hotkeys.screenshot_fullscreen",
+            "Screenshot Full Screen",
+            cfg.hotkeys.screenshot_fullscreen.as_str(),
+        ),
+        (
+            "hotkeys.screenshot_region",
+            "Screenshot Selection",
+            cfg.hotkeys.screenshot_region.as_str(),
+        ),
+        (
+            "hotkeys.screenshot_toolbar",
+            "Screenshot Toolbar",
+            cfg.hotkeys.screenshot_toolbar.as_str(),
+        ),
+        ("hotkeys.snap_left", "Snap Left", cfg.hotkeys.snap_left.as_str()),
+        ("hotkeys.snap_right", "Snap Right", cfg.hotkeys.snap_right.as_str()),
+        ("hotkeys.snap_up", "Snap Maximize", cfg.hotkeys.snap_up.as_str()),
+        ("hotkeys.snap_down", "Snap Bottom", cfg.hotkeys.snap_down.as_str()),
+        ("hotkeys.snap_center", "Snap Center", cfg.hotkeys.snap_center.as_str()),
+        ("hotkeys.snap_top_left", "Snap Top-Left Quarter", cfg.hotkeys.snap_top_left.as_str()),
+        ("hotkeys.snap_top_right", "Snap Top-Right Quarter", cfg.hotkeys.snap_top_right.as_str()),
+        (
+            "hotkeys.snap_bottom_left",
+            "Snap Bottom-Left Quarter",
+            cfg.hotkeys.snap_bottom_left.as_str(),
+        ),
+        (
+            "hotkeys.snap_bottom_right",
+            "Snap Bottom-Right Quarter",
+            cfg.hotkeys.snap_bottom_right.as_str(),
+        ),
+        ("hotkeys.snap_restore", "Restore Pre-Snap Window", cfg.hotkeys.snap_restore.as_str()),
+        ("hotkeys.snap_next_monitor", "Throw to Next Monitor", cfg.hotkeys.snap_next_monitor.as_str()),
+        ("hotkeys.snap_prev_monitor", "Throw to Prev Monitor", cfg.hotkeys.snap_prev_monitor.as_str()),
+        ("hotkeys.recovery", "Emergency Taskbar Recovery", cfg.hotkeys.recovery.as_str()),
+    ]
 }
 
 pub(super) struct SettingRow {
@@ -231,6 +301,7 @@ pub(super) fn build_tab_sections(tab: SettingsTab, cfg: &Config) -> Vec<Settings
         SettingsTab::Dock => tab_dock::build_sections(cfg),
         SettingsTab::SearchAndOverlays => tab_overlays_search::build_sections(cfg),
         SettingsTab::Calendar => vec![],
+        SettingsTab::DailyLog => tab_daily_log::build_sections(cfg),
         SettingsTab::Notifications => tab_notifications::build_sections(cfg),
         SettingsTab::TaskbarCutover => tab_taskbar::build_sections(cfg),
     }
@@ -291,6 +362,7 @@ pub(super) fn reset_tab_defaults(tab: SettingsTab, cfg: &mut Config) -> &'static
         SettingsTab::Dock => tab_dock::reset_defaults(cfg),
         SettingsTab::SearchAndOverlays => tab_overlays_search::reset_defaults(cfg),
         SettingsTab::Calendar => "Calendar feeds unchanged",
+        SettingsTab::DailyLog => tab_daily_log::reset_defaults(cfg),
         SettingsTab::Notifications => tab_notifications::reset_defaults(cfg),
         SettingsTab::TaskbarCutover => tab_taskbar::reset_defaults(cfg),
     }

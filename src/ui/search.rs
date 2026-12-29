@@ -38,7 +38,7 @@ use crate::ipc::{EventBus, IconData, ShellEvent, UiAction};
 use crate::platform::dpi::dip_to_px;
 use crate::platform::monitors::{MonitorInfo, resolve_active_monitor};
 use crate::platform::win_events::{
-    copy_text_to_clipboard, launch_path, read_text_from_clipboard,
+    activate_window, copy_text_to_clipboard, launch_path, read_text_from_clipboard,
 };
 use crate::state::ShellState;
 use crate::state::icons::dpi_to_bucket;
@@ -440,10 +440,23 @@ fn execute_selected_item() {
             SearchItemKind::Math { result } => {
                 copy_text_to_clipboard(&result);
             }
-            SearchItemKind::Clipboard { text } => {
+            SearchItemKind::Clipboard { text, .. } => {
                 if !text.is_empty() {
                     copy_text_to_clipboard(&text);
                 }
+            }
+            SearchItemKind::ClipboardImage { id, .. } => {
+                if let Some(dib) = crate::index::clipboard::get_clipboard_dib(id) {
+                    crate::index::clipboard::write_dib_to_clipboard(&dib);
+                }
+            }
+            SearchItemKind::Emoji { glyph } => {
+                if !glyph.is_empty() {
+                    copy_text_to_clipboard(&glyph);
+                }
+            }
+            SearchItemKind::SwitchWindow { hwnd } => {
+                activate_window(hwnd);
             }
             SearchItemKind::WebSearch { url } => {
                 if !url.is_empty() {
@@ -457,11 +470,15 @@ fn execute_selected_item() {
                         .spawn();
                 }
             }
+            SearchItemKind::AddTodo { title } => {
+                bus.emit(ShellEvent::Ui(UiAction::TodoAdd {
+                    title,
+                    priority: crate::todo::TodoPriority::Normal,
+                    due_date: None,
+                }));
+            }
             SearchItemKind::SystemAction(SystemActionKind::HazelDeckSettings) => {
                 bus.emit(ShellEvent::Ui(UiAction::OpenSettings));
-            }
-            SearchItemKind::SystemAction(SystemActionKind::OpenLauncher) => {
-                bus.emit(ShellEvent::Ui(UiAction::ToggleLauncher));
             }
             SearchItemKind::SystemAction(SystemActionKind::ScreenshotSelection) => {
                 bus.emit(ShellEvent::Ui(UiAction::TakeScreenshotRegion));
@@ -667,6 +684,27 @@ unsafe extern "system" fn search_wndproc(
                     if let Some(t) = copied {
                         copy_text_to_clipboard(&t);
                     }
+                } else if ch == 'P' {
+                    // Toggle pin on the currently selected Clipboard History item
+                    SEARCH_STATE.with(|cell| {
+                        if let Some(st) = cell.borrow_mut().as_mut() {
+                            if let Some(item) = st.results.get(st.selected_idx) {
+                                let clip_id = match item.kind {
+                                    SearchItemKind::Clipboard { id, .. }
+                                    | SearchItemKind::ClipboardImage { id, .. }
+                                        if id > 0 =>
+                                    {
+                                        Some(id)
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(id) = clip_id {
+                                    crate::index::clipboard::toggle_pin_clipboard(id);
+                                    emit_query_changed(st, hwnd);
+                                }
+                            }
+                        }
+                    });
                 } else if ch == 'V' {
                     if let Some(clip) = read_text_from_clipboard() {
                         let clean: String = clip.chars().filter(|c| !c.is_control()).collect();
@@ -1134,8 +1172,12 @@ fn paint_search(hwnd: HWND) {
                             SearchItemKind::Math { .. } => '\u{E8EF}',
                             SearchItemKind::SystemAction(_) => '\u{E713}',
                             SearchItemKind::Clipboard { .. } => '\u{E77F}',
+                            SearchItemKind::ClipboardImage { .. } => '\u{EB9F}',
+                            SearchItemKind::Emoji { .. } => '\u{E76E}',
+                            SearchItemKind::SwitchWindow { .. } => '\u{E737}',
                             SearchItemKind::WebSearch { .. } => '\u{E774}',
                             SearchItemKind::ShellCommand { .. } => '\u{E756}',
+                            SearchItemKind::AddTodo { .. } => '\u{E73A}',
                         };
                         paint_badge_pill(
                             rt,
@@ -1162,8 +1204,13 @@ fn paint_search(hwnd: HWND) {
                     let badge_label = if selected {
                         match item.kind {
                             SearchItemKind::App | SearchItemKind::File | SearchItemKind::WebSearch { .. } => "↵ Open",
-                            SearchItemKind::Math { .. } | SearchItemKind::Clipboard { .. } => "↵ Copy",
+                            SearchItemKind::Math { .. }
+                            | SearchItemKind::Clipboard { .. }
+                            | SearchItemKind::ClipboardImage { .. }
+                            | SearchItemKind::Emoji { .. } => "↵ Copy",
+                            SearchItemKind::SwitchWindow { .. } => "↵ Focus",
                             SearchItemKind::SystemAction(_) | SearchItemKind::ShellCommand { .. } => "↵ Run",
+                            SearchItemKind::AddTodo { .. } => "↵ Add",
                         }
                     } else {
                         match item.kind {
@@ -1172,8 +1219,12 @@ fn paint_search(hwnd: HWND) {
                             SearchItemKind::Math { .. } => "Calc",
                             SearchItemKind::SystemAction(_) => "Action",
                             SearchItemKind::Clipboard { .. } => "Clip",
+                            SearchItemKind::ClipboardImage { .. } => "Image",
+                            SearchItemKind::Emoji { .. } => "Emoji",
+                            SearchItemKind::SwitchWindow { .. } => "Window",
                             SearchItemKind::WebSearch { .. } => "Web",
                             SearchItemKind::ShellCommand { .. } => "Shell",
+                            SearchItemKind::AddTodo { .. } => "To-Do",
                         }
                     };
                     let badge_w = if selected { 62.0 } else { 48.0 };

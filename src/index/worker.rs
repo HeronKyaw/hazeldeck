@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -32,9 +33,141 @@ pub enum SearchItemKind {
     File,
     Math { result: String },
     SystemAction(SystemActionKind),
-    Clipboard { text: String },
+    Clipboard { id: u64, text: String, pinned: bool },
+    ClipboardImage { id: u64, pinned: bool },
+    Emoji { glyph: String },
+    SwitchWindow { hwnd: isize },
     WebSearch { url: String },
     ShellCommand { command: String },
+    AddTodo { title: String },
+}
+
+/// Lightweight snapshot of open top-level windows `(hwnd, title, app_name)` synced from `ShellState`
+/// so Spotlight can jump straight to any open window without Win32 calls during search.
+fn open_windows_store() -> &'static Mutex<Vec<(isize, String, String)>> {
+    static STORE: OnceLock<Mutex<Vec<(isize, String, String)>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn update_open_windows_snapshot(windows: Vec<(isize, String, String)>) {
+    if let Ok(mut guard) = open_windows_store().lock() {
+        *guard = windows;
+    }
+}
+
+const EMOJI_TABLE: &[(&str, &str, &str)] = &[
+    ("😀", "grinning smile happy", "Grinning Face"),
+    ("😂", "joy laugh lol tears", "Face with Tears of Joy"),
+    ("😊", "blush smile warm", "Smiling Face"),
+    ("😍", "heart eyes love", "Heart Eyes"),
+    ("🤔", "thinking hmm wonder", "Thinking Face"),
+    ("😎", "cool sunglasses", "Smiling Face with Sunglasses"),
+    ("🥳", "party celebrate birthday", "Partying Face"),
+    ("😭", "cry sad sob", "Loudly Crying Face"),
+    ("🔥", "fire hot lit flame", "Fire"),
+    ("✨", "sparkles magic shine", "Sparkles"),
+    ("🚀", "rocket launch ship deploy", "Rocket"),
+    ("🎉", "tada party confetti celebrate", "Party Popper"),
+    ("❤️", "heart red love", "Red Heart"),
+    ("👍", "thumbsup yes ok approve like", "Thumbs Up"),
+    ("👎", "thumbsdown no dislike", "Thumbs Down"),
+    ("👏", "clap applause bravo", "Clapping Hands"),
+    ("🙏", "pray thanks please", "Folded Hands"),
+    ("👋", "wave hello hi bye", "Waving Hand"),
+    ("🤝", "handshake deal agree", "Handshake"),
+    ("👀", "eyes look watch review", "Eyes"),
+    ("🧠", "brain smart idea think", "Brain"),
+    ("💡", "bulb idea tip light", "Light Bulb"),
+    ("⚡", "zap lightning fast bolt", "High Voltage"),
+    ("⭐", "star favorite", "Star"),
+    ("🌟", "glowing star", "Glowing Star"),
+    ("✅", "check done ok yes green", "Check Mark Button"),
+    ("❌", "cross x no error cancel", "Cross Mark"),
+    ("⚠️", "warning alert caution", "Warning"),
+    ("❗", "exclamation important", "Exclamation Mark"),
+    ("❓", "question help", "Question Mark"),
+    ("📌", "pin pushpin tack", "Pushpin"),
+    ("📎", "paperclip attach", "Paperclip"),
+    ("📝", "memo note edit write", "Memo"),
+    ("📁", "folder dir directory", "File Folder"),
+    ("🔍", "search find magnifier", "Magnifying Glass"),
+    ("🔒", "lock secure private", "Locked"),
+    ("🔑", "key password auth", "Key"),
+    ("⚙️", "gear settings config", "Gear"),
+    ("🛠️", "tools build fix wrench", "Hammer and Wrench"),
+    ("🐛", "bug issue defect", "Bug"),
+    ("🧪", "test lab experiment", "Test Tube"),
+    ("📦", "package box release", "Package"),
+    ("🎯", "target goal bullseye", "Direct Hit"),
+    ("🏆", "trophy win award", "Trophy"),
+    ("⏱️", "timer stopwatch clock", "Stopwatch"),
+    ("📅", "calendar date schedule", "Calendar"),
+    ("☕", "coffee cafe break", "Hot Beverage"),
+    ("🎵", "music note audio", "Musical Note"),
+    ("📷", "camera photo screenshot", "Camera"),
+    ("🎥", "video record movie", "Movie Camera"),
+    ("💻", "laptop computer dev code", "Laptop"),
+    ("🌐", "globe web internet", "Globe"),
+    ("→", "arrow right next", "Right Arrow"),
+    ("←", "arrow left back prev", "Left Arrow"),
+    ("↑", "arrow up", "Up Arrow"),
+    ("↓", "arrow down", "Down Arrow"),
+    ("↔", "arrow both left right", "Left Right Arrow"),
+    ("✓", "check tick yes", "Check Mark"),
+    ("✗", "cross x ballot", "Ballot X"),
+    ("•", "bullet dot", "Bullet"),
+    ("—", "emdash dash long", "Em Dash"),
+    ("…", "ellipsis dots", "Horizontal Ellipsis"),
+    ("©", "copyright copy", "Copyright"),
+    ("™", "trademark tm", "Trade Mark"),
+    ("®", "registered reg", "Registered"),
+    ("°", "degree deg temp", "Degree Sign"),
+    ("±", "plusminus pm", "Plus-Minus"),
+    ("×", "multiply times mult", "Multiplication Sign"),
+    ("÷", "divide div", "Division Sign"),
+    ("≠", "neq notequal", "Not Equal"),
+    ("≤", "leq less equal", "Less-Than or Equal"),
+    ("≥", "geq greater equal", "Greater-Than or Equal"),
+    ("≈", "approx about", "Almost Equal"),
+    ("∞", "infinity inf", "Infinity"),
+    ("€", "euro eur currency", "Euro Sign"),
+    ("£", "pound gbp currency", "Pound Sign"),
+    ("¥", "yen jpy currency", "Yen Sign"),
+    ("⌘", "cmd command mac", "Command Key"),
+    ("⌥", "opt option alt", "Option Key"),
+    ("⇧", "shift", "Shift Key"),
+    ("¯\\_(ツ)_/¯", "shrug dunno kaomoji", "Shrug Kaomoji"),
+    ("(╯°□°)╯︵ ┻━┻", "tableflip flip angry kaomoji", "Table Flip"),
+];
+
+fn search_emojis(filter: &str, max_items: usize) -> Vec<SearchItem> {
+    let q = filter.trim().to_ascii_lowercase();
+    EMOJI_TABLE
+        .iter()
+        .filter_map(|&(glyph, keywords, name)| {
+            let score = if q.is_empty() {
+                100
+            } else if name.to_ascii_lowercase().contains(&q) {
+                400
+            } else if keywords.split_whitespace().any(|k| k.starts_with(&q)) {
+                350
+            } else if keywords.contains(&q) {
+                200
+            } else {
+                return None;
+            };
+            Some(SearchItem {
+                title: format!("{glyph}  {name}"),
+                subtitle: format!("Emoji & Symbol · {keywords}"),
+                target_path: glyph.to_string(),
+                kind: SearchItemKind::Emoji {
+                    glyph: glyph.to_string(),
+                },
+                score: 14_000 + score,
+            })
+        })
+        .take(max_items)
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +201,7 @@ impl AppCategory {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct IndexedApp {
     pub name: String,
@@ -288,7 +422,89 @@ fn execute_search(
         }
     }
 
-    // 0b. Clipboard History (`cb [filter]` or `clip [filter]`)
+    // 1b. Quick-add To-Do via `todo <task>` or `t <task>`
+    if let Some(rest) = query
+        .strip_prefix("todo ")
+        .or_else(|| query.strip_prefix("TODO "))
+        .or_else(|| query.strip_prefix("t "))
+    {
+        let task = rest.trim();
+        if !task.is_empty() {
+            return vec![SearchItem {
+                title: format!("Add To-Do: {task}"),
+                subtitle: "HazelDeck To-Do List · Press Enter to add task".to_string(),
+                target_path: task.to_string(),
+                kind: SearchItemKind::AddTodo {
+                    title: task.to_string(),
+                },
+                score: 20_000,
+            }];
+        }
+    }
+
+    // 0b. Emoji & Symbol Picker (`:<query>` or `emoji [query]`)
+    if let Some(emoji_q) = query
+        .strip_prefix(':')
+        .or_else(|| {
+            if query_lower == "emoji" {
+                Some("")
+            } else {
+                query
+                    .strip_prefix("emoji ")
+                    .or_else(|| query.strip_prefix("EMOJI "))
+            }
+        })
+    {
+        let hits = search_emojis(emoji_q, max_total);
+        if !hits.is_empty() {
+            return hits;
+        }
+    }
+
+    // 0b2. Explicit Open Window Switcher (`w <query>` or `win <query>`)
+    if let Some(win_q) = query
+        .strip_prefix("w ")
+        .or_else(|| query.strip_prefix("W "))
+        .or_else(|| query.strip_prefix("win "))
+        .or_else(|| query.strip_prefix("WIN "))
+        .or_else(|| if query_lower == "w" || query_lower == "win" { Some("") } else { None })
+    {
+        let wq = win_q.trim().to_ascii_lowercase();
+        let snap = open_windows_store()
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut win_hits: Vec<SearchItem> = snap
+            .into_iter()
+            .filter_map(|(hwnd, title, app)| {
+                let s = if wq.is_empty() {
+                    100
+                } else {
+                    let st = fuzzy_score(&wq, &title.to_ascii_lowercase());
+                    let sa = fuzzy_score(&wq, &app.to_ascii_lowercase());
+                    st.into_iter().chain(sa).max()?
+                };
+                Some(SearchItem {
+                    title: if title.trim().is_empty() {
+                        app.clone()
+                    } else {
+                        title
+                    },
+                    subtitle: format!("Open Window · {app}"),
+                    target_path: String::new(),
+                    kind: SearchItemKind::SwitchWindow { hwnd },
+                    score: 16_000 + s,
+                })
+            })
+            .collect();
+        win_hits.sort_by(|a, b| b.score.cmp(&a.score));
+        win_hits.truncate(max_total);
+        if !win_hits.is_empty() {
+            return win_hits;
+        }
+    }
+
+    // 0b3. Clipboard History (`cb [filter]` or `clip [filter]`)
     if config.search.enable_clipboard_history {
         let cb_filter = if query_lower == "cb" || query_lower == "clip" {
             Some("")
@@ -304,10 +520,12 @@ fn execute_search(
             if entries.is_empty() {
                 return vec![SearchItem {
                     title: "Clipboard history is empty".to_string(),
-                    subtitle: "Copy text anywhere to populate history".to_string(),
+                    subtitle: "Copy text or images anywhere to populate history".to_string(),
                     target_path: String::new(),
                     kind: SearchItemKind::Clipboard {
+                        id: 0,
                         text: String::new(),
+                        pinned: false,
                     },
                     score: 10_000,
                 }];
@@ -315,12 +533,36 @@ fn execute_search(
             return entries
                 .into_iter()
                 .enumerate()
-                .map(|(i, e)| SearchItem {
-                    title: e.preview,
-                    subtitle: "Clipboard History · Press Enter to copy".to_string(),
-                    target_path: String::new(),
-                    kind: SearchItemKind::Clipboard { text: e.text },
-                    score: 15_000 - i as i32,
+                .map(|(i, e)| {
+                    let pin_tag = if e.pinned { "📌 " } else { "" };
+                    let sub_pin = if e.pinned {
+                        "Pinned · Enter to copy · Ctrl+P to unpin"
+                    } else {
+                        "Clipboard · Enter to copy · Ctrl+P to pin"
+                    };
+                    match e.content {
+                        super::clipboard::ClipboardContent::Text(text) => SearchItem {
+                            title: format!("{pin_tag}{}", e.preview),
+                            subtitle: sub_pin.to_string(),
+                            target_path: String::new(),
+                            kind: SearchItemKind::Clipboard {
+                                id: e.id,
+                                text,
+                                pinned: e.pinned,
+                            },
+                            score: 15_000 - i as i32,
+                        },
+                        super::clipboard::ClipboardContent::Image { .. } => SearchItem {
+                            title: format!("{pin_tag}{}", e.preview),
+                            subtitle: format!("Image {sub_pin}"),
+                            target_path: String::new(),
+                            kind: SearchItemKind::ClipboardImage {
+                                id: e.id,
+                                pinned: e.pinned,
+                            },
+                            score: 15_000 - i as i32,
+                        },
+                    }
                 })
                 .collect();
         }
@@ -350,6 +592,32 @@ fn execute_search(
                 score: 10_000,
             });
         }
+    }
+
+    // 1c. Open Windows matching query (jump directly to an open tab/window)
+    if let Ok(snap) = open_windows_store().lock() {
+        let mut win_hits: Vec<SearchItem> = snap
+            .iter()
+            .filter_map(|(hwnd, title, app)| {
+                let st = fuzzy_score(&query_lower, &title.to_ascii_lowercase());
+                let sa = fuzzy_score(&query_lower, &app.to_ascii_lowercase());
+                let s = st.into_iter().chain(sa).max()?;
+                Some(SearchItem {
+                    title: if title.trim().is_empty() {
+                        app.clone()
+                    } else {
+                        title.clone()
+                    },
+                    subtitle: format!("Open Window · {app}"),
+                    target_path: String::new(),
+                    kind: SearchItemKind::SwitchWindow { hwnd: *hwnd },
+                    score: s + 650,
+                })
+            })
+            .collect();
+        win_hits.sort_by(|a, b| b.score.cmp(&a.score));
+        win_hits.truncate(3.min(max_cat));
+        results.extend(win_hits);
     }
 
     // 2. Apps (Start Menu .lnk/.exe)

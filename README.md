@@ -17,18 +17,18 @@
 ## Highlights
 
 - **Floating Dock** — Bottom, Left, or Right edge anchoring, smooth hover magnification, live DWM window previews, drag-to-pin & drag-file-onto-app launch, pinned Folder Stacks, unread notification badges, progress strips, Recycle Bin integration, and Smart Auto-Hide (Intellihide).
-- **Top Bar** — Active app context, clickable & scrollable Windows Virtual Desktops (plus live **GlazeWM** / **Komorebi** workspace bridge), interactive Media / SMTC flyout with lyrics, iCal / Google / Outlook / Apple Calendar flyout, Wi-Fi / VPN / Bluetooth / Audio Mixer Control Center, live UIA System Tray, and opt-in CPU / RAM / Network / Weather pills (strictly paused when hidden or fullscreen).
-- **Spotlight Search (`Alt+Space`)** — Instant fuzzy search across installed `.lnk` & UWP apps, background file index (with native **Voidtools Everything IPC** support), inline math + unit & currency conversion, Clipboard History (`cb`), Web Search (`g `, `yt `, `gh `, `ddg `), Shell Runner (`> `), and System Actions.
+- **Top Bar** — Active app context, clickable & scrollable Windows Virtual Desktops (plus live **GlazeWM** / **Komorebi** workspace bridge), interactive Media / SMTC flyout with lyrics, unified **Calendar + Daily Log + To-Do List** flyout, **Notification Center** with in-session history, Focus Assist / DND sync, and per-app filter pills, Wi-Fi / VPN / Bluetooth / Audio Output & **Microphone Input + Mute** Control Center with a live Top Bar **mic-in-use privacy dot**, live UIA System Tray, and opt-in CPU / RAM / Network / Weather pills (strictly paused when hidden or fullscreen).
+- **Spotlight Search (`Alt+Space` or solo `Win` key)** — Instant fuzzy search across installed `.lnk` & UWP apps, **open window switching** (inline or `w <query>`), background file index (with native **Voidtools Everything IPC** support), inline math + unit & currency conversion, **Text & Image Clipboard History** (`cb`, `Ctrl+P` to pin), **Emoji & Symbol Picker** (`:<query>`), Web Search (`g `, `yt `, `gh `, `ddg `), Shell Runner (`> `), Quick-Add To-Do (`todo <task>` / `t <task>`), and System Actions.
 - **macOS-Style Screenshot, Screen Recording & Quick Markup (`Win+Shift+3 / 4 / 5`)** —
   - `Win+Shift+3` — Instant full-screen capture
   - `Win+Shift+4` — Frozen-screen selection & live mode-switcher bar; press **`Space`** to toggle **Window Capture** with soft macOS-style drop shadow & rounded transparent PNG
-  - `Win+Shift+5` — Floating glass Toolbar with **native H.264 MP4 Screen Recording** (entire screen or selected area + pulsing live `REC` pill), `3s` / `5s` / `10s` delay timer, and cursor/shadow/clipboard toggles
-  - **Floating bottom-right preview thumbnail** (auto-dismissing, pauses on hover, 2-step delete confirmation) + click to open the lazy-allocated **Quick Markup Editor** (Arrow, Box, Highlighter, Pixelate/Redact, Crop, Undo, Copy, Save)
-- **App Launcher (`Ctrl+Alt+Space` or solo `Win` key)** — Fullscreen or floating app grid with folders and hidden-app controls.
+  - `Win+Shift+5` — Floating glass Toolbar with **native H.264 MP4 Screen Recording + WASAPI Loopback System Audio** (entire screen or selected area + pulsing live `REC` pill), `3s` / `5s` / `10s` delay timer, and cursor/shadow/clipboard toggles
+  - **Floating bottom-right preview thumbnail** (auto-dismissing, pauses on hover, 2-step delete confirmation) + click to open the lazy-allocated **Quick Markup Editor** (Arrow, Box, Freehand Pen, Highlighter, Blur, Pixelate/Redact, Numbered Step Callouts, Text, Crop, Undo, Copy, Save)
+- **Built-In Window Snapping v2** — DPI- and DWM-border-aware tiling with halves, repeated-press thirds (`Left / Right / Center`), quarters (`Ctrl+Alt+U/I/J/K`), pre-snap restore (`Ctrl+Alt+Backspace`), cross-monitor throw (`Ctrl+Alt+Shift+Left/Right`), configurable gap, and drag-to-edge/corner snap zones.
 - **Window Overview / Mission Control (`Ctrl+Alt+Tab` or Hot Corner)** — Live DWM window tiles grouped by app with keyboard filter-to-focus.
 - **Icon-Only App Switcher (`Alt+Tab` & `Alt+\``)** — Fast macOS-style app-grouped MRU switcher.
 - **Volume & Brightness HUD** — Minimal click-through overlay with `IAudioEndpointVolume`, laptop backlight, and timeout-bounded external monitor **DDC/CI** control.
-- **Lazy Settings UI & Hot-Reload `config.toml`** — Settings window is created on demand and torn down on close (0 MB idle RAM).
+- **Lazy Settings UI, Hotkey Recorder & Accessibility** — Settings window is created on demand and torn down on close (0 MB idle RAM), featuring a live click-to-record Hotkey Recorder with conflict detection, Windows Reduced Motion sync (`SPI_GETCLIENTAREAANIMATION`), and full keyboard navigation across flyouts and menus.
 
 ---
 
@@ -36,13 +36,16 @@
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Alt + Space` | Spotlight Search |
-| `Ctrl + Alt + Space` / solo `Win` | App Launcher |
+| `Alt + Space` / solo `Win` | Spotlight Search |
 | `Ctrl + Alt + Tab` | Window Overview (Mission Control) |
 | `Alt + Tab` / `Alt + \`` | App Switcher / Same-App Window Cycle |
 | `Win + Shift + 3` | Screenshot Entire Screen |
 | `Win + Shift + 4` | Screenshot Selection (press `Space` for Window Capture with shadow) |
 | `Win + Shift + 5` | Interactive Screenshot & Screen Recording Toolbar |
+| `Ctrl + Alt + Left / Right / Up / Down / C` | Snap Active Window (Left/Right cycle 1/2 → 2/3 → 1/3, Max, Bottom, Center) |
+| `Ctrl + Alt + U / I / J / K` | Snap Active Window to Quarters (Top-Left, Top-Right, Bottom-Left, Bottom-Right) |
+| `Ctrl + Alt + Backspace` | Restore Pre-Snap Window Size & Position |
+| `Ctrl + Alt + Shift + Left / Right` | Throw Active Window to Previous / Next Monitor |
 | `Ctrl + Alt + Shift + R` | **Emergency Recovery** — Restore stock Windows taskbar & reset AppBars |
 
 ---

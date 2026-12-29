@@ -71,8 +71,11 @@ pub(super) fn build_sections(cfg: &Config) -> Vec<SettingsSection> {
                             TaskbarMode::HiddenWithAppbar => "Hidden + AppBar Active".to_string(),
                             TaskbarMode::Untouched => "Untouched".to_string(),
                         },
-                        highlight_warning: cfg.taskbar.effective_mode()
-                            == TaskbarMode::HiddenWithAppbar,
+                        tone: if cfg.taskbar.effective_mode() == TaskbarMode::HiddenWithAppbar {
+                            super::model::ReadoutTone::Warning
+                        } else {
+                            super::model::ReadoutTone::Success
+                        },
                     },
                 },
                 SettingRow {

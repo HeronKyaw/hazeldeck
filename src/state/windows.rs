@@ -35,6 +35,10 @@ impl WindowRegistry {
         self.entries.len()
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = (&isize, &WindowEntry)> {
+        self.entries.iter()
+    }
+
     pub fn get_mut(&mut self, hwnd: isize) -> Option<&mut WindowEntry> {
         self.entries.get_mut(&hwnd)
     }

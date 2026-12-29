@@ -6,23 +6,35 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
-use windows::Win32::Media::MediaFoundation::{
-    IMFSinkWriter, MF_API_VERSION, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MFCreateAttributes, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Video,
-    MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
-    MFSTARTUP_NOSOCKET,
+use windows::Win32::Media::Audio::{
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
+    eConsole, eRender,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::Media::MediaFoundation::{
+    IMFSinkWriter, MF_API_VERSION, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Audio,
+    MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_RGB32,
+    MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize,
+};
 use windows::core::{HSTRING, PCWSTR};
 
 use super::capture::{build_recording_path, capture_screen_rect};
 
 const TARGET_FPS: u32 = 24;
 const FRAME_DURATION_100NS: i64 = 10_000_000 / TARGET_FPS as i64;
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
-/// Active background MP4 (H.264) screen recording session using native Windows Media Foundation.
+/// Active background MP4 (H.264 + optional AAC WASAPI loopback audio) screen recording session.
 pub struct ScreenRecorder {
     stop_flag: Arc<AtomicBool>,
     handle: Option<JoinHandle<Result<PathBuf, String>>>,
@@ -39,6 +51,7 @@ impl ScreenRecorder {
         width: i32,
         height: i32,
         include_cursor: bool,
+        record_system_audio: bool,
         save_dir: PathBuf,
     ) -> Result<Self, String> {
         // H.264 requires even width and height >= 16.
@@ -60,6 +73,7 @@ impl ScreenRecorder {
                     rec_w,
                     rec_h,
                     include_cursor,
+                    record_system_audio,
                     thread_path,
                     thread_stop,
                 )
@@ -70,6 +84,7 @@ impl ScreenRecorder {
             path = %output_path.display(),
             w = rec_w,
             h = rec_h,
+            audio = record_system_audio,
             "started native MP4 screen recording"
         );
 
@@ -113,12 +128,220 @@ fn pack_u64(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
+struct LoopbackAudio {
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+    stream_index: u32,
+    sample_rate: u32,
+    src_channels: u16,
+    src_bits: u16,
+    is_float: bool,
+    frames_written: u64,
+}
+
+impl LoopbackAudio {
+    unsafe fn try_init(writer: &IMFSinkWriter) -> Option<Self> {
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()? };
+        let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()? };
+        let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None).ok()? };
+        let fmt_ptr = unsafe { client.GetMixFormat().ok()? };
+        if fmt_ptr.is_null() {
+            return None;
+        }
+        let wfx: WAVEFORMATEX = unsafe { *fmt_ptr };
+        let is_float = wfx.wFormatTag == WAVE_FORMAT_IEEE_FLOAT
+            || (wfx.wFormatTag == WAVE_FORMAT_EXTENSIBLE && wfx.wBitsPerSample == 32);
+
+        // Initialize shared-mode loopback buffer (200 ms)
+        let init_res = unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                2_000_000,
+                0,
+                fmt_ptr,
+                None,
+            )
+        };
+        unsafe {
+            CoTaskMemFree(Some(fmt_ptr as *const _));
+        }
+        if let Err(err) = init_res {
+            warn!(error = %err, "WASAPI loopback Initialize failed; falling back to video-only");
+            return None;
+        }
+
+        let capture: IAudioCaptureClient = unsafe { client.GetService().ok()? };
+
+        // Media Foundation AAC encoder supports 44100 or 48000 Hz stereo PCM16 cleanly.
+        let sample_rate = if wfx.nSamplesPerSec == 44100 {
+            44100
+        } else {
+            48000
+        };
+        let out_channels: u32 = 2;
+
+        // Output AAC stream
+        let out_type = unsafe { MFCreateMediaType().ok()? };
+        unsafe {
+            out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).ok()?;
+            out_type.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC).ok()?;
+            out_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16).ok()?;
+            out_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate).ok()?;
+            out_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, out_channels).ok()?;
+            out_type.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16_000).ok()?;
+        }
+        let stream_index = match unsafe { writer.AddStream(&out_type) } {
+            Ok(idx) => idx,
+            Err(err) => {
+                warn!(error = %err, "MF AAC AddStream failed; falling back to video-only");
+                return None;
+            }
+        };
+
+        // Input PCM16 stereo stream
+        let in_type = unsafe { MFCreateMediaType().ok()? };
+        let block_align = out_channels * 2;
+        unsafe {
+            in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).ok()?;
+            in_type.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).ok()?;
+            in_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16).ok()?;
+            in_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate).ok()?;
+            in_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, out_channels).ok()?;
+            in_type.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align).ok()?;
+            in_type
+                .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, sample_rate * block_align)
+                .ok()?;
+        }
+        if let Err(err) = unsafe { writer.SetInputMediaType(stream_index, &in_type, None) } {
+            warn!(error = %err, "MF PCM SetInputMediaType failed; falling back to video-only");
+            return None;
+        }
+
+        Some(Self {
+            client,
+            capture,
+            stream_index,
+            sample_rate,
+            src_channels: wfx.nChannels.max(1),
+            src_bits: wfx.wBitsPerSample,
+            is_float,
+            frames_written: 0,
+        })
+    }
+
+    unsafe fn start(&self) {
+        let _ = unsafe { self.client.Start() };
+    }
+
+    unsafe fn stop(&self) {
+        let _ = unsafe { self.client.Stop() };
+    }
+
+    unsafe fn drain_into_writer(&mut self, writer: &IMFSinkWriter) {
+        loop {
+            let packet_frames = match unsafe { self.capture.GetNextPacketSize() } {
+                Ok(n) if n > 0 => n,
+                _ => break,
+            };
+            let mut data_ptr: *mut u8 = std::ptr::null_mut();
+            let mut num_frames: u32 = 0;
+            let mut flags: u32 = 0;
+            if unsafe {
+                self.capture
+                    .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+            }
+            .is_err()
+            {
+                break;
+            }
+            if num_frames == 0 {
+                let _ = unsafe { self.capture.ReleaseBuffer(0) };
+                break;
+            }
+
+            let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
+            let out_bytes = (num_frames as usize) * 4; // 16-bit stereo
+            let mut pcm = vec![0u8; out_bytes];
+
+            if !silent {
+                let ch = self.src_channels as usize;
+                if self.is_float && self.src_bits == 32 {
+                    let floats = unsafe {
+                        std::slice::from_raw_parts(
+                            data_ptr as *const f32,
+                            num_frames as usize * ch,
+                        )
+                    };
+                    for f in 0..num_frames as usize {
+                        let l = floats[f * ch].clamp(-1.0, 1.0);
+                        let r = if ch >= 2 {
+                            floats[f * ch + 1].clamp(-1.0, 1.0)
+                        } else {
+                            l
+                        };
+                        let li = (l * 32767.0) as i16;
+                        let ri = (r * 32767.0) as i16;
+                        pcm[f * 4..f * 4 + 2].copy_from_slice(&li.to_le_bytes());
+                        pcm[f * 4 + 2..f * 4 + 4].copy_from_slice(&ri.to_le_bytes());
+                    }
+                } else if self.src_bits == 16 {
+                    let samples = unsafe {
+                        std::slice::from_raw_parts(
+                            data_ptr as *const i16,
+                            num_frames as usize * ch,
+                        )
+                    };
+                    for f in 0..num_frames as usize {
+                        let li = samples[f * ch];
+                        let ri = if ch >= 2 { samples[f * ch + 1] } else { li };
+                        pcm[f * 4..f * 4 + 2].copy_from_slice(&li.to_le_bytes());
+                        pcm[f * 4 + 2..f * 4 + 4].copy_from_slice(&ri.to_le_bytes());
+                    }
+                }
+            }
+
+            let _ = unsafe { self.capture.ReleaseBuffer(num_frames) };
+
+            if let Ok(buf) = unsafe { MFCreateMemoryBuffer(out_bytes as u32) } {
+                let mut dst_ptr: *mut u8 = std::ptr::null_mut();
+                if unsafe { buf.Lock(&mut dst_ptr, None, None) }.is_ok() && !dst_ptr.is_null() {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(pcm.as_ptr(), dst_ptr, out_bytes);
+                        let _ = buf.Unlock();
+                        let _ = buf.SetCurrentLength(out_bytes as u32);
+                    }
+                    if let Ok(sample) = unsafe { MFCreateSample() } {
+                        let sample_time =
+                            ((self.frames_written as i128) * 10_000_000 / self.sample_rate as i128)
+                                as i64;
+                        let sample_dur =
+                            ((num_frames as i128) * 10_000_000 / self.sample_rate as i128) as i64;
+                        unsafe {
+                            let _ = sample.AddBuffer(&buf);
+                            let _ = sample.SetSampleTime(sample_time);
+                            let _ = sample.SetSampleDuration(sample_dur);
+                            let _ = writer.WriteSample(self.stream_index, &sample);
+                        }
+                        self.frames_written += num_frames as u64;
+                    }
+                }
+            }
+            if packet_frames == 0 {
+                break;
+            }
+        }
+    }
+}
+
 fn run_recorder_loop(
     left: i32,
     top: i32,
     width: u32,
     height: u32,
     include_cursor: bool,
+    record_system_audio: bool,
     output_path: PathBuf,
     stop_flag: Arc<AtomicBool>,
 ) -> Result<PathBuf, String> {
@@ -135,6 +358,7 @@ fn run_recorder_loop(
             width,
             height,
             include_cursor,
+            record_system_audio,
             &output_path,
             &stop_flag,
         );
@@ -151,6 +375,7 @@ unsafe fn record_with_mf(
     width: u32,
     height: u32,
     include_cursor: bool,
+    record_system_audio: bool,
     output_path: &PathBuf,
     stop_flag: &AtomicBool,
 ) -> Result<(), String> {
@@ -226,9 +451,22 @@ unsafe fn record_with_mf(
         writer
             .SetInputMediaType(stream_index, &in_type, None)
             .map_err(|e| format!("SetInputMediaType: {e}"))?;
+    }
+
+    // Optional WASAPI loopback system audio stream (AAC)
+    let mut audio = if record_system_audio {
+        unsafe { LoopbackAudio::try_init(&writer) }
+    } else {
+        None
+    };
+
+    unsafe {
         writer
             .BeginWriting()
             .map_err(|e| format!("BeginWriting: {e}"))?;
+        if let Some(a) = audio.as_ref() {
+            a.start();
+        }
     }
 
     let frame_bytes = (width as usize) * (height as usize) * 4;
@@ -239,6 +477,11 @@ unsafe fn record_with_mf(
 
     while !stop_flag.load(Ordering::Acquire) {
         let tick_start = Instant::now();
+        if let Some(a) = audio.as_mut() {
+            unsafe {
+                a.drain_into_writer(&writer);
+            }
+        }
         if let Some(img) = capture_screen_rect(
             left,
             top,
@@ -286,12 +529,17 @@ unsafe fn record_with_mf(
     }
 
     unsafe {
+        if let Some(a) = audio.as_mut() {
+            a.drain_into_writer(&writer);
+            a.stop();
+        }
         if let Err(err) = writer.Finalize() {
             warn!(error = %err, "IMFSinkWriter::Finalize failed");
         }
     }
     info!(
         frames = frames_written,
+        has_audio = audio.is_some(),
         path = %output_path.display(),
         "finalized screen recording"
     );

@@ -1,15 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{
     CloseHandle, FreeLibrary, HANDLE, HMODULE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
@@ -17,20 +17,36 @@ use windows::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
     FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
 };
+use windows::Win32::System::Com::{
+    CLSIDFromString, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
+    CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, RRF_RT_REG_DWORD,
-    RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_DWORD,
+    REG_OPTION_NON_VOLATILE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW,
+    RegGetValueW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects,
 };
-use windows::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, SendNotifyMessageW, WM_SETTINGCHANGE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
     VIRTUAL_KEY, VK_LWIN,
 };
-use windows::core::{PCWSTR, s, w};
+use windows::Win32::UI::Notifications::INotificationActivationCallback;
+use windows::Win32::UI::Shell::PropertiesSystem::{
+    GPS_DEFAULT, IPropertyStore, PROPERTYKEY, SHGetPropertyStoreFromParsingName,
+};
+use windows::Win32::UI::Shell::{
+    AO_NONE, ApplicationActivationManager, IApplicationActivationManager, QUNS_BUSY,
+    QUNS_PRESENTATION_MODE, SHQueryUserNotificationState, ShellExecuteW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    ASFW_ANY, AllowSetForegroundWindow, HWND_BROADCAST, SW_SHOWNORMAL, SendNotifyMessageW,
+    WM_SETTINGCHANGE,
+};
+use windows::core::{GUID, PCWSTR, s, w};
 
 use crate::ipc::{EventBus, NotificationItem, NotificationSnapshot, ShellEvent};
 
@@ -160,27 +176,46 @@ fn notification_worker_loop(
         .unwrap_or(INVALID_HANDLE_VALUE);
 
     let mut dismissed: HashSet<i64> = HashSet::new();
+    let mut history_cache: HashMap<i64, NotificationItem> = HashMap::new();
     let mut do_not_disturb = query_windows_dnd();
     let mut last_snapshot = NotificationSnapshot::default();
 
     let emit_refresh = |sqlite: Option<&WinSqlite>,
                         db_path: Option<&Path>,
                         dismissed: &mut HashSet<i64>,
+                        history_cache: &mut HashMap<i64, NotificationItem>,
                         dnd: bool,
                         last_snapshot: &mut NotificationSnapshot,
                         force: bool| {
-        let mut items = match (sqlite, db_path) {
+        let db_items = match (sqlite, db_path) {
             (Some(sql), Some(p)) if p.exists() => sql.query_toasts(p),
             _ => Vec::new(),
         };
 
-        // Prune dismissed IDs that Windows has already purged from wpndatabase.db
-        if !dismissed.is_empty() {
-            let live_ids: HashSet<i64> = items.iter().map(|i| i.id).collect();
-            dismissed.retain(|id| live_ids.contains(id));
+        // Merge newly observed toasts into the in-session history cache so notifications
+        // remain reviewable in the Notification Center even after Windows expires transient rows.
+        for item in db_items {
+            if !dismissed.contains(&item.id) {
+                history_cache.insert(item.id, item);
+            }
         }
+        history_cache.retain(|id, _| !dismissed.contains(id));
 
-        items.retain(|item| !dismissed.contains(&item.id));
+        let now_ft = current_filetime();
+        let mut items: Vec<NotificationItem> = history_cache
+            .values()
+            .cloned()
+            .map(|mut it| {
+                it.time_label = format_relative_filetime(it.arrival_filetime, now_ft);
+                it
+            })
+            .collect();
+        items.sort_by(|a, b| b.arrival_filetime.cmp(&a.arrival_filetime).then_with(|| b.id.cmp(&a.id)));
+        if items.len() > 60 {
+            let keep_ids: HashSet<i64> = items.iter().take(60).map(|i| i.id).collect();
+            history_cache.retain(|id, _| keep_ids.contains(id));
+            items.truncate(60);
+        }
 
         let snap = NotificationSnapshot {
             unread_count: items.len(),
@@ -199,6 +234,7 @@ fn notification_worker_loop(
         sqlite.as_ref(),
         db_path_ref,
         &mut dismissed,
+        &mut history_cache,
         do_not_disturb,
         &mut last_snapshot,
         true,
@@ -224,6 +260,7 @@ fn notification_worker_loop(
                         sqlite.as_ref(),
                         db_path_ref,
                         &mut dismissed,
+                        &mut history_cache,
                         &mut do_not_disturb,
                         &mut last_snapshot,
                         &emit_refresh,
@@ -248,6 +285,7 @@ fn notification_worker_loop(
                 sqlite.as_ref(),
                 db_path_ref,
                 &mut dismissed,
+                &mut history_cache,
                 do_not_disturb,
                 &mut last_snapshot,
                 false,
@@ -267,6 +305,7 @@ fn notification_worker_loop(
                     sqlite.as_ref(),
                     db_path_ref,
                     &mut dismissed,
+                    &mut history_cache,
                     &mut do_not_disturb,
                     &mut last_snapshot,
                     &emit_refresh,
@@ -285,6 +324,7 @@ fn notification_worker_loop(
                 sqlite.as_ref(),
                 db_path_ref,
                 &mut dismissed,
+                &mut history_cache,
                 do_not_disturb,
                 &mut last_snapshot,
                 false,
@@ -308,6 +348,7 @@ fn handle_cmd<F>(
     sqlite: Option<&WinSqlite>,
     db_path: Option<&Path>,
     dismissed: &mut HashSet<i64>,
+    history_cache: &mut HashMap<i64, NotificationItem>,
     do_not_disturb: &mut bool,
     last_snapshot: &mut NotificationSnapshot,
     emit_refresh: &F,
@@ -317,6 +358,7 @@ where
         Option<&WinSqlite>,
         Option<&Path>,
         &mut HashSet<i64>,
+        &mut HashMap<i64, NotificationItem>,
         bool,
         &mut NotificationSnapshot,
         bool,
@@ -326,22 +368,56 @@ where
         NotificationCmd::Shutdown => return true,
         NotificationCmd::RefreshNow => {
             *do_not_disturb = query_windows_dnd();
-            emit_refresh(sqlite, db_path, dismissed, *do_not_disturb, last_snapshot, false);
+            emit_refresh(
+                sqlite,
+                db_path,
+                dismissed,
+                history_cache,
+                *do_not_disturb,
+                last_snapshot,
+                false,
+            );
         }
         NotificationCmd::Dismiss(id) => {
             dismissed.insert(id);
-            emit_refresh(sqlite, db_path, dismissed, *do_not_disturb, last_snapshot, false);
+            history_cache.remove(&id);
+            emit_refresh(
+                sqlite,
+                db_path,
+                dismissed,
+                history_cache,
+                *do_not_disturb,
+                last_snapshot,
+                false,
+            );
         }
         NotificationCmd::ClearAll => {
             for item in &last_snapshot.items {
                 dismissed.insert(item.id);
             }
-            emit_refresh(sqlite, db_path, dismissed, *do_not_disturb, last_snapshot, false);
+            history_cache.clear();
+            emit_refresh(
+                sqlite,
+                db_path,
+                dismissed,
+                history_cache,
+                *do_not_disturb,
+                last_snapshot,
+                false,
+            );
         }
         NotificationCmd::ToggleDnd => {
             *do_not_disturb = !*do_not_disturb;
             set_windows_dnd(*do_not_disturb);
-            emit_refresh(sqlite, db_path, dismissed, *do_not_disturb, last_snapshot, true);
+            emit_refresh(
+                sqlite,
+                db_path,
+                dismissed,
+                history_cache,
+                *do_not_disturb,
+                last_snapshot,
+                true,
+            );
         }
         NotificationCmd::OpenWindowsCenter => {
             trigger_win_n_shortcut();
@@ -350,7 +426,7 @@ where
     false
 }
 
-/// Reads Windows Do Not Disturb / global toast mute setting from HKCU.
+/// Reads Windows Do Not Disturb / Focus Assist / Presentation state from HKCU + `SHQueryUserNotificationState`.
 pub fn query_windows_dnd() -> bool {
     let mut val: u32 = 1;
     let mut size = size_of::<u32>() as u32;
@@ -366,8 +442,16 @@ pub fn query_windows_dnd() -> bool {
         )
         .is_ok()
     };
-    // 0 means toasts are disabled (Do Not Disturb is ON); 1 or absent means enabled.
-    ok && val == 0
+    if ok && val == 0 {
+        return true;
+    }
+    // Also honor Windows Focus Assist / Presentation Mode via SHQueryUserNotificationState.
+    if let Ok(quns) = unsafe { SHQueryUserNotificationState() } {
+        if quns == QUNS_BUSY || quns == QUNS_PRESENTATION_MODE {
+            return true;
+        }
+    }
+    false
 }
 
 /// Writes Windows global toast mute setting (`NOC_GLOBAL_SETTING_TOASTS_ENABLED`)
@@ -574,7 +658,7 @@ impl WinSqlite {
                 }
                 let app_name = friendly_app_name(&primary_id);
                 let time_label = format_relative_filetime(arrival_ft, now_ft);
-                let launch_url = extract_toast_launch_url(&payload_xml);
+                let (launch_args, activation_type) = extract_toast_launch_info(&payload_xml);
 
                 out.push(NotificationItem {
                     id,
@@ -584,7 +668,8 @@ impl WinSqlite {
                     body,
                     time_label,
                     arrival_filetime: arrival_ft,
-                    launch_url,
+                    launch_args,
+                    activation_type,
                 });
             }
             unsafe {
@@ -622,7 +707,7 @@ impl Drop for WinSqlite {
     }
 }
 
-fn current_filetime() -> u64 {
+pub fn current_filetime() -> u64 {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -631,22 +716,400 @@ fn current_filetime() -> u64 {
         .saturating_add(FILETIME_EPOCH_DIFF_100NS)
 }
 
-/// Extracts an `http://` or `https://` URL from a toast's `launch="..."` attribute, if present.
-pub fn extract_toast_launch_url(xml: &str) -> Option<String> {
-    let idx = xml.find("launch=")?;
-    let after = &xml[idx + 7..];
-    let quote = after.chars().next()?;
-    if quote != '"' && quote != '\'' {
+/// Extracts `(launch_args, activation_type)` strictly from the opening `<toast ...>` tag.
+pub fn extract_toast_launch_info(xml: &str) -> (Option<String>, Option<String>) {
+    let Some(toast_idx) = xml.find("<toast") else {
+        return (None, None);
+    };
+    let after_toast = &xml[toast_idx + 6..];
+    let Some(gt_idx) = after_toast.find('>') else {
+        return (None, None);
+    };
+    let tag = &after_toast[..gt_idx];
+
+    let launch_args = extract_xml_attr(tag, "launch").filter(|s| !s.is_empty());
+    let activation_type = extract_xml_attr(tag, "activationType").filter(|s| !s.is_empty());
+    (launch_args, activation_type)
+}
+
+fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let needle = format!("{attr_name}=");
+    let mut search_start = 0usize;
+    while let Some(rel) = tag[search_start..].find(&needle) {
+        let idx = search_start + rel;
+        // Ensure attribute name is preceded by whitespace (not part of another attribute name)
+        if idx == 0 || bytes[idx - 1].is_ascii_whitespace() {
+            let after = &tag[idx + needle.len()..];
+            let quote = after.chars().next()?;
+            if quote == '"' || quote == '\'' {
+                let inner = &after[1..];
+                let end = inner.find(quote)?;
+                let decoded = unescape_xml(&inner[..end]);
+                return Some(decoded.trim().to_string());
+            }
+        }
+        search_start = idx + needle.len();
+    }
+    None
+}
+
+/// Returns `true` if `launch` should be activated as a Windows protocol URI (`ShellExecuteW`).
+pub fn is_protocol_uri(launch: &str, activation_type: Option<&str>) -> bool {
+    let trimmed = launch.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if activation_type
+        .map(|t| t.eq_ignore_ascii_case("protocol"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("ms-settings:")
+    {
+        return true;
+    }
+    if let Some(colon) = trimmed.find("://") {
+        if (2..=24).contains(&colon) {
+            let scheme = &trimmed[..colon];
+            let mut chars = scheme.chars();
+            if let Some(first) = chars.next() {
+                if first.is_ascii_alphabetic()
+                    && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Activates a Windows toast notification through the same native mechanisms as Windows
+/// Action Center so apps (Telegram, WhatsApp, Discord, Slack, Teams, browsers, UWP/Store apps)
+/// navigate straight into the specific conversation/channel/tab:
+/// 1. Protocol URI (`activationType="protocol"` or URI scheme in `launch="..."`)
+/// 2. Win32 COM `INotificationActivationCallback::Activate` (via `CustomActivator` / Start Menu `.lnk` `ToastActivatorCLSID`)
+/// 3. UWP / MSIX `IApplicationActivationManager::ActivateApplication` (with `launch="..."` args)
+///
+/// Returns `true` if native activation succeeded; `false` if the caller should fall back to
+/// focusing/launching the app window.
+pub fn activate_toast_native(
+    primary_id: &str,
+    launch_args: Option<&str>,
+    activation_type: Option<&str>,
+) -> bool {
+    let trimmed_pid = primary_id.trim();
+    let args_str = launch_args.map(str::trim).unwrap_or("");
+
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+
+    // 1. Protocol URI activation (e.g. https://, tg://, slack://, discord://, mailto:)
+    if !args_str.is_empty() && is_protocol_uri(args_str, activation_type) {
+        let wide_uri = to_wide_z(args_str);
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide_uri.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res.0 as isize) > 32 {
+            info!(uri = %args_str, "activated toast notification via protocol URI");
+            return true;
+        }
+    }
+
+    if trimmed_pid.is_empty() {
+        return false;
+    }
+
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let need_uninit = com_hr.is_ok();
+
+    let mut activated = false;
+
+    // 2. Win32 COM INotificationActivationCallback (Telegram Desktop, Chrome, Edge, Slack, Electron, etc.)
+    if let Some(clsid) = find_toast_activator_clsid(trimmed_pid) {
+        let aumid_w = to_wide_z(trimmed_pid);
+        let args_w = to_wide_z(args_str);
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            match CoCreateInstance::<_, INotificationActivationCallback>(
+                &clsid,
+                None,
+                CLSCTX_LOCAL_SERVER,
+            ) {
+                Ok(cb) => match cb.Activate(
+                    PCWSTR(aumid_w.as_ptr()),
+                    PCWSTR(args_w.as_ptr()),
+                    &[],
+                ) {
+                    Ok(()) => {
+                        info!(
+                            primary_id = %trimmed_pid,
+                            has_args = !args_str.is_empty(),
+                            "activated toast via INotificationActivationCallback"
+                        );
+                        activated = true;
+                    }
+                    Err(err) => {
+                        debug!(
+                            primary_id = %trimmed_pid,
+                            error = %err,
+                            "INotificationActivationCallback::Activate failed"
+                        );
+                    }
+                },
+                Err(err) => {
+                    debug!(
+                        primary_id = %trimmed_pid,
+                        error = %err,
+                        "CoCreateInstance(INotificationActivationCallback) failed"
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. UWP / MSIX / Store Packaged Apps via IApplicationActivationManager::ActivateApplication
+    if !activated && trimmed_pid.contains('!') {
+        let aumid_w = to_wide_z(trimmed_pid);
+        let args_w = to_wide_z(args_str);
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            match CoCreateInstance::<_, IApplicationActivationManager>(
+                &ApplicationActivationManager,
+                None,
+                CLSCTX_LOCAL_SERVER,
+            ) {
+                Ok(aam) => match aam.ActivateApplication(
+                    PCWSTR(aumid_w.as_ptr()),
+                    PCWSTR(args_w.as_ptr()),
+                    AO_NONE,
+                ) {
+                    Ok(pid) => {
+                        info!(
+                            primary_id = %trimmed_pid,
+                            pid,
+                            has_args = !args_str.is_empty(),
+                            "activated packaged app toast via IApplicationActivationManager"
+                        );
+                        activated = true;
+                    }
+                    Err(err) => {
+                        debug!(
+                            primary_id = %trimmed_pid,
+                            error = %err,
+                            "IApplicationActivationManager::ActivateApplication failed"
+                        );
+                    }
+                },
+                Err(err) => {
+                    debug!(
+                        primary_id = %trimmed_pid,
+                        error = %err,
+                        "CoCreateInstance(ApplicationActivationManager) failed"
+                    );
+                }
+            }
+        }
+    }
+
+    if need_uninit {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+
+    activated
+}
+
+fn to_wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn activator_clsid_cache() -> &'static Mutex<HashMap<String, GUID>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, GUID>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn find_toast_activator_clsid(primary_id: &str) -> Option<GUID> {
+    let key = primary_id.to_ascii_lowercase();
+    if let Ok(guard) = activator_clsid_cache().lock() {
+        if let Some(&guid) = guard.get(&key) {
+            return Some(guid);
+        }
+    }
+
+    // 1. Registry HKCU & HKLM \SOFTWARE\Classes\AppUserModelId\<primary_id> -> CustomActivator
+    //    (try both raw primary_id and slash-normalized variant used by Windows)
+    let slash_variant = primary_id.replace('\\', "/");
+    let candidates: Vec<&str> = if slash_variant != primary_id {
+        vec![primary_id, slash_variant.as_str()]
+    } else {
+        vec![primary_id]
+    };
+
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        for cand in &candidates {
+            if let Some(guid) = read_custom_activator_from_reg(root, cand) {
+                if let Ok(mut guard) = activator_clsid_cache().lock() {
+                    guard.insert(key, guid);
+                }
+                return Some(guid);
+            }
+        }
+    }
+
+    // 2. Start Menu .lnk shortcuts: match PKEY_AppUserModel_ID -> read PKEY_AppUserModel_ToastActivatorCLSID
+    if let Some(guid) = find_toast_activator_in_start_menu(primary_id) {
+        if let Ok(mut guard) = activator_clsid_cache().lock() {
+            guard.insert(key, guid);
+        }
+        return Some(guid);
+    }
+
+    None
+}
+
+fn read_custom_activator_from_reg(root: HKEY, primary_id: &str) -> Option<GUID> {
+    let subkey = format!("SOFTWARE\\Classes\\AppUserModelId\\{primary_id}");
+    let subkey_w = to_wide_z(&subkey);
+    let mut buf = [0u16; 128];
+    let mut bytes = (buf.len() * size_of::<u16>()) as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            w!("CustomActivator"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut bytes),
+        )
+        .is_ok()
+    };
+    if !ok || bytes < 4 {
         return None;
     }
-    let inner = &after[1..];
-    let end = inner.find(quote)?;
-    let raw = unescape_xml(inner[..end].trim());
+    let len = (bytes as usize / 2).saturating_sub(1);
+    let clsid_str = String::from_utf16_lossy(&buf[..len]);
+    parse_clsid_string(&clsid_str)
+}
+
+fn parse_clsid_string(raw: &str) -> Option<GUID> {
     let trimmed = raw.trim();
-    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        Some(trimmed.to_string())
+    if trimmed.is_empty() {
+        return None;
+    }
+    let braced = if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        trimmed.to_string()
     } else {
-        None
+        format!("{{{trimmed}}}")
+    };
+    let wide = to_wide_z(&braced);
+    unsafe { CLSIDFromString(PCWSTR(wide.as_ptr())).ok() }
+}
+
+const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+    pid: 5,
+};
+
+const PKEY_APP_USER_MODEL_TOAST_ACTIVATOR_CLSID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+    pid: 26,
+};
+
+fn find_toast_activator_in_start_menu(primary_id: &str) -> Option<GUID> {
+    let target_norm = primary_id.replace('\\', "/").to_ascii_lowercase();
+    let mut roots = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        roots.push(
+            PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+    if let Some(progdata) = std::env::var_os("PROGRAMDATA") {
+        roots.push(
+            PathBuf::from(progdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+    for root in roots {
+        if let Some(guid) = scan_lnk_dir_for_activator(&root, &target_norm, 0) {
+            return Some(guid);
+        }
+    }
+    None
+}
+
+fn scan_lnk_dir_for_activator(dir: &Path, target_norm: &str, depth: usize) -> Option<GUID> {
+    if depth > 4 || !dir.is_dir() {
+        return None;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(g) = scan_lnk_dir_for_activator(&path, target_norm, depth + 1) {
+                return Some(g);
+            }
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("lnk"))
+            .unwrap_or(false)
+        {
+            if let Some(g) = read_lnk_toast_activator(&path, target_norm) {
+                return Some(g);
+            }
+        }
+    }
+    None
+}
+
+fn read_lnk_toast_activator(lnk_path: &Path, target_norm: &str) -> Option<GUID> {
+    let path_w: Vec<u16> = lnk_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let store: IPropertyStore =
+            SHGetPropertyStoreFromParsingName(PCWSTR(path_w.as_ptr()), None, GPS_DEFAULT).ok()?;
+        let id_prop = store.GetValue(&PKEY_APP_USER_MODEL_ID).ok()?;
+        let aumid = id_prop.to_string();
+        if aumid.trim().replace('\\', "/").to_ascii_lowercase() != target_norm {
+            return None;
+        }
+
+        let clsid_prop = store
+            .GetValue(&PKEY_APP_USER_MODEL_TOAST_ACTIVATOR_CLSID)
+            .ok()?;
+        let guid = parse_clsid_string(&clsid_prop.to_string())?;
+        if guid != GUID::zeroed() {
+            Some(guid)
+        } else {
+            None
+        }
     }
 }
 
@@ -856,14 +1319,23 @@ mod tests {
 
     #[test]
     fn parses_toast_xml_and_entities() {
-        let xml = r#"<toast launch="https://example.com/a&amp;b"><visual><binding template="ToastGeneric"><text id="1">Build &amp; Test</text><text id="2">All 12 tests passed &lt;ok&gt;</text></binding></visual></toast>"#;
+        let xml = r#"<toast launch="https://example.com/a&amp;b" activationType="protocol"><visual><binding template="ToastGeneric"><text id="1">Build &amp; Test</text><text id="2">All 12 tests passed &lt;ok&gt;</text></binding></visual></toast>"#;
         let (title, body) = parse_toast_xml(xml);
         assert_eq!(title, "Build & Test");
         assert_eq!(body, "All 12 tests passed <ok>");
-        assert_eq!(
-            extract_toast_launch_url(xml).as_deref(),
-            Some("https://example.com/a&b")
-        );
+        let (launch, act) = extract_toast_launch_info(xml);
+        assert_eq!(launch.as_deref(), Some("https://example.com/a&b"));
+        assert_eq!(act.as_deref(), Some("protocol"));
+        assert!(is_protocol_uri("https://example.com/a&b", act.as_deref()));
+
+        // Telegram / messaging app toast with structured launch args (not a URL)
+        let tg_xml = r#"<toast launch="action=show&amp;peer=123456&amp;msg=789"><visual><binding template="ToastGeneric"><text>Alice</text><text>Hey! launch="fake"</text></binding></visual></toast>"#;
+        let (tg_launch, tg_act) = extract_toast_launch_info(tg_xml);
+        assert_eq!(tg_launch.as_deref(), Some("action=show&peer=123456&msg=789"));
+        assert_eq!(tg_act, None);
+        assert!(!is_protocol_uri("action=show&peer=123456&msg=789", None));
+        assert!(is_protocol_uri("tg://resolve?domain=test", None));
+        assert!(!is_protocol_uri(r"C:\Program Files\App\app.exe", None));
     }
 
     #[test]

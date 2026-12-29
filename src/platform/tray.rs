@@ -137,7 +137,7 @@ pub fn query_running_tray_apps() -> Vec<TrayAppItem> {
                 .find(|u| {
                     let ul = u.name.to_ascii_lowercase();
                     (!tooltip.is_empty() && ul.contains(&tooltip.to_ascii_lowercase()))
-                        || ul.contains(&app_stem.to_ascii_lowercase())
+                        || uia_matches_stem(&ul, &app_stem.to_ascii_lowercase())
                 })
                 .map(|u| u.name.clone())
                 .unwrap_or_else(|| {
@@ -238,10 +238,11 @@ pub fn query_running_tray_apps() -> Vec<TrayAppItem> {
         }) {
             continue;
         }
-        // Try to match to a running process by stem
+        // Try to match to a running process by stem (bidirectional + token matching so
+        // "iCloud" -> iCloudHome.exe and "Phone Link" -> PhoneExperienceHost.exe match)
         if let Some((fname, proc_info)) = running.iter().find(|(k, _)| {
             let stem = k.trim_end_matches(".exe");
-            stem.len() >= 3 && ul.contains(stem)
+            stem.len() >= 3 && uia_matches_stem(&ul, stem)
         }) {
             if seen_keys.insert(fname.clone()) {
                 let short_name = u.name.lines().next().unwrap_or(&u.name).trim().to_string();
@@ -278,18 +279,30 @@ struct UiaLiveTrayButton {
 /// Uses Windows UI Automation (`IUIAutomation`) to inspect Explorer's live notification area
 /// (`Shell_TrayWnd`) and hidden overflow window (`NotifyIconOverflowWindow`) on demand.
 fn query_uia_live_tray_buttons() -> Vec<UiaLiveTrayButton> {
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    };
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_ButtonControlTypeId,
     };
     use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
     let mut items = Vec::new();
     let uia: IUIAutomation = match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) } {
         Ok(u) => u,
-        Err(_) => return items,
+        Err(_) => {
+            if com_ok {
+                unsafe { CoUninitialize() };
+            }
+            return items;
+        }
     };
     let Ok(cond) = (unsafe { uia.CreateTrueCondition() }) else {
+        if com_ok {
+            unsafe { CoUninitialize() };
+        }
         return items;
     };
 
@@ -356,6 +369,9 @@ fn query_uia_live_tray_buttons() -> Vec<UiaLiveTrayButton> {
         }
     }
 
+    if com_ok {
+        unsafe { CoUninitialize() };
+    }
     items
 }
 
@@ -390,9 +406,75 @@ fn collect_running_process_windows() -> HashMap<String, RunningProc> {
             let _ = enum_tray_proc(next, LPARAM(ptr as isize));
             child = next;
         }
+
+        // Also include running background/MSIX processes (e.g. PhoneExperienceHost.exe,
+        // iCloudHome.exe, iCloudServices.exe) that may not own a top-level or HWND_MESSAGE window
+        // while minimized to the system tray.
+        collect_toolhelp_processes(&mut map);
     }
 
     map
+}
+
+fn collect_toolhelp_processes(map: &mut HashMap<String, RunningProc>) {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return;
+        };
+        if snap.is_invalid() {
+            return;
+        }
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let fname = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
+                if !fname.is_empty() && !map.contains_key(&fname) {
+                    if let Some(exe_path) = query_process_path(entry.th32ProcessID) {
+                        map.insert(
+                            fname,
+                            RunningProc {
+                                exe_path,
+                                best_hwnd: None,
+                                has_visible: false,
+                            },
+                        );
+                    }
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+}
+
+fn uia_matches_stem(uia_lower: &str, stem_lower: &str) -> bool {
+    if stem_lower.len() < 3 {
+        return false;
+    }
+    if uia_lower.contains(stem_lower) {
+        return true;
+    }
+    if uia_lower.len() >= 3 && stem_lower.contains(uia_lower) {
+        return true;
+    }
+    uia_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok.len() >= 4 && stem_lower.contains(tok))
 }
 
 unsafe extern "system" fn enum_tray_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -546,6 +628,13 @@ fn resolve_known_folder_path(raw: &str) -> String {
 }
 
 fn prettify_exe_stem(stem: &str) -> String {
+    match stem.to_ascii_lowercase().as_str() {
+        "phoneexperiencehost" | "yourphone" => return "Phone Link".to_string(),
+        "icloudhome" | "icloudservices" | "iclouddrive" | "icloudphotos" => {
+            return "iCloud".to_string();
+        }
+        _ => {}
+    }
     let cleaned = stem.replace(['_', '-'], " ");
     let mut chars = cleaned.chars();
     match chars.next() {
@@ -716,15 +805,45 @@ pub fn open_native_tray_overflow(anchor_x_px: i32, anchor_y_px: i32) -> bool {
     }
 }
 
+/// Runs `query_running_tray_apps()` on a background thread (deduplicated so at most
+/// one query is in flight at a time) and delivers the fresh list via `EventBus`.
+pub fn refresh_tray_apps_async(bus: crate::ipc::EventBus) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+    if IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("hazeldeck-tray-refresh".to_string())
+        .spawn(move || {
+            let items = query_running_tray_apps();
+            IN_FLIGHT.store(false, Ordering::Release);
+            bus.emit(crate::ipc::ShellEvent::TrayAppsUpdated(items));
+        });
+    if spawned.is_err() {
+        IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
 /// Cleanly quits a background/tray application by its executable filename (`app_key`, e.g. `"discord.exe"`).
-/// Sends `WM_CLOSE` to its top-level windows first, then terminates any lingering tray process.
+/// Sends `WM_CLOSE` to its top-level and message-only windows first, then terminates any lingering tray process.
 pub fn quit_tray_app(app_key: &str) {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
     use windows::Win32::System::Threading::{PROCESS_TERMINATE, TerminateProcess};
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
     let target = app_key.to_ascii_lowercase();
     if target.is_empty() || target == "explorer.exe" || target == "hazeldeck.exe" {
         return;
+    }
+
+    // Immediately drop cached proxy records for this app so it doesn't linger in queries.
+    if let Ok(mut map) = tray_store().lock() {
+        map.retain(|_, rec| rec.app_key.to_ascii_lowercase() != target);
     }
 
     struct CollectCtx {
@@ -757,7 +876,7 @@ pub fn quit_tray_app(app_key: &str) {
     }
 
     let mut ctx = CollectCtx {
-        target,
+        target: target.clone(),
         pids: HashSet::new(),
         hwnds: Vec::new(),
     };
@@ -766,6 +885,52 @@ pub fn quit_tray_app(app_key: &str) {
             Some(collect_proc),
             LPARAM(&mut ctx as *mut CollectCtx as isize),
         );
+
+        // Also walk HWND_MESSAGE (-3) child windows for tray-only background apps.
+        let hwnd_message = HWND(-3isize as *mut _);
+        let mut child = HWND::default();
+        let mut guard = 0usize;
+        while guard < 4096 {
+            guard += 1;
+            let Ok(next) = FindWindowExW(hwnd_message, child, PCWSTR::null(), PCWSTR::null())
+            else {
+                break;
+            };
+            if next.0.is_null() {
+                break;
+            }
+            let _ = collect_proc(next, LPARAM(&mut ctx as *mut CollectCtx as isize));
+            child = next;
+        }
+
+        // Also catch any background processes matching `target` without windows.
+        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            if !snap.is_invalid() {
+                let mut entry = PROCESSENTRY32W {
+                    dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                    ..Default::default()
+                };
+                if Process32FirstW(snap, &mut entry).is_ok() {
+                    loop {
+                        let end = entry
+                            .szExeFile
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(entry.szExeFile.len());
+                        let fname = String::from_utf16_lossy(&entry.szExeFile[..end])
+                            .to_ascii_lowercase();
+                        if fname == target {
+                            ctx.pids.insert(entry.th32ProcessID);
+                        }
+                        if Process32NextW(snap, &mut entry).is_err() {
+                            break;
+                        }
+                    }
+                }
+                let _ = CloseHandle(snap);
+            }
+        }
+
         for h in &ctx.hwnds {
             let _ = PostMessageW(*h, WM_CLOSE, windows::Win32::Foundation::WPARAM(0), LPARAM(0));
         }

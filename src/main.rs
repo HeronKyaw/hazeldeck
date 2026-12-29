@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod daily_log;
 mod index;
 mod ipc;
 mod media_hw;
 mod platform;
 mod state;
+mod todo;
 mod ui;
 
 use std::cell::RefCell;
@@ -69,7 +71,6 @@ use crate::ui::dock_menu::DockContextMenu;
 use crate::ui::flyouts::TopBarFlyouts;
 use crate::ui::folder_stack::FolderStackPopup;
 use crate::ui::hud::{HudKind, HudSurface};
-use crate::ui::launcher::LauncherSurface;
 use crate::ui::overview::OverviewSurface;
 use crate::ui::preview::PreviewPopup;
 use crate::ui::projection::{ProjectionSurface, apply_projection_mode};
@@ -117,6 +118,7 @@ static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 struct ShellRuntime {
     coordinator_hwnd: HWND,
     config_path: PathBuf,
+    hotkeys: HotkeyManager,
     d2d: Option<D2dContext>,
     state: ShellState,
     taskbar: TaskbarGuard,
@@ -131,7 +133,6 @@ struct ShellRuntime {
     topbar: Option<TopBarManager>,
     dock: Option<DockManager>,
     search: Option<SearchSurface>,
-    launcher: Option<LauncherSurface>,
     projection: Option<ProjectionSurface>,
     switcher: Option<SwitcherSurface>,
     screenshot: Option<ScreenshotSurface>,
@@ -143,6 +144,7 @@ struct ShellRuntime {
     _toast: Option<ToastSurface>,
     _tray_proxy: crate::platform::tray::TrayProxyService,
     notif_baseline_ready: bool,
+    notif_started_filetime: u64,
     seen_notif_ids: std::collections::HashSet<i64>,
     last_fullscreen_ids: Vec<String>,
     brightness_initialized: bool,
@@ -246,6 +248,9 @@ fn main() {
         *cell.borrow_mut() = Some(bus.clone());
     });
 
+    // Sync Windows "Show animations" / reduced motion preference on startup.
+    ui::anim::refresh_reduced_motion(config.general.reduced_motion);
+
     // 5. Create hidden coordinator HWND for Win32 broadcast messages, hotkeys, and bus wakeups.
     let coordinator_hwnd = match create_coordinator_window() {
         Ok(hwnd) => hwnd,
@@ -256,67 +261,9 @@ fn main() {
     };
     bus.attach_hwnd(coordinator_hwnd);
 
-    // 6. Always register recovery hotkey (Ctrl+Alt+Shift+R) first, then Search & Launcher.
+    // 6. Register all configured global hotkeys (recovery first, then search/overview/screenshot/snap).
     let mut hotkeys = HotkeyManager::new();
-    if let Err(err) = hotkeys.register(
-        coordinator_hwnd,
-        HotkeyId::Recovery,
-        &config.hotkeys.recovery,
-    ) {
-        warn!(error = %err, "failed to register recovery hotkey");
-    }
-    if let Err(err) = hotkeys.register(
-        coordinator_hwnd,
-        HotkeyId::Search,
-        &config.hotkeys.search,
-    ) {
-        warn!(error = %err, "failed to register Search hotkey");
-    }
-    if let Err(err) = hotkeys.register(
-        coordinator_hwnd,
-        HotkeyId::Launcher,
-        &config.hotkeys.launcher,
-    ) {
-        warn!(error = %err, "failed to register Launcher hotkey");
-    }
-    if config.overview.enabled && !config.hotkeys.overview.trim().is_empty() {
-        if let Err(err) = hotkeys.register(
-            coordinator_hwnd,
-            HotkeyId::Overview,
-            &config.hotkeys.overview,
-        ) {
-            warn!(error = %err, "failed to register Overview hotkey");
-        }
-    }
-    if config.screenshot.enabled {
-        for (id, spec, label) in [
-            (
-                HotkeyId::ScreenshotFull,
-                &config.hotkeys.screenshot_fullscreen,
-                "ScreenshotFull",
-            ),
-            (
-                HotkeyId::ScreenshotRegion,
-                &config.hotkeys.screenshot_region,
-                "ScreenshotRegion",
-            ),
-            (
-                HotkeyId::ScreenshotToolbar,
-                &config.hotkeys.screenshot_toolbar,
-                "ScreenshotToolbar",
-            ),
-        ] {
-            let trimmed = spec.trim();
-            let handled_by_hook = trimmed.eq_ignore_ascii_case("Win+Shift+3")
-                || trimmed.eq_ignore_ascii_case("Win+Shift+4")
-                || trimmed.eq_ignore_ascii_case("Win+Shift+5");
-            if !trimmed.is_empty() && !handled_by_hook {
-                if let Err(err) = hotkeys.register(coordinator_hwnd, id, trimmed) {
-                    warn!(error = %err, hotkey = label, "failed to register Screenshot hotkey");
-                }
-            }
-        }
-    }
+    register_all_hotkeys(coordinator_hwnd, &mut hotkeys, &config);
     let clipboard_listening = unsafe { AddClipboardFormatListener(coordinator_hwnd).is_ok() };
 
     // 6b. Subscribe to OS brightness change broadcasts (zero-polling laptop/panel HUD).
@@ -363,6 +310,10 @@ fn main() {
         config.hotkeys.replace_win_key,
     );
     let mut state = ShellState::new(config, monitors, system_theme, icon_worker);
+    let dlog_path = daily_log::daily_log_path_for_config(&paths.config_file);
+    state.daily_log = daily_log::DailyLogStore::load_or_default(&dlog_path);
+    let todo_path = todo::todo_path_for_config(&paths.config_file);
+    state.todo = todo::TodoStore::load_or_default(&todo_path);
 
     info!(
         dark_mode = state.tokens.is_dark,
@@ -389,7 +340,6 @@ fn main() {
         overview,
         toast,
         search,
-        launcher,
         projection,
         switcher,
         screenshot,
@@ -431,9 +381,6 @@ fn main() {
                 let search = SearchSurface::init(d2d.clone(), bus.clone(), &state)
                     .map_err(|e| warn!(error = %e, "Search init failed"))
                     .ok();
-                let launcher = LauncherSurface::init(d2d.clone(), bus.clone(), &state)
-                    .map_err(|e| warn!(error = %e, "Launcher init failed"))
-                    .ok();
                 let projection = ProjectionSurface::init(d2d.clone(), &state)
                     .map_err(|e| warn!(error = %e, "Projection init failed"))
                     .ok();
@@ -444,7 +391,7 @@ fn main() {
                     .map_err(|e| warn!(error = %e, "ScreenshotSurface init failed"))
                     .ok();
                 info!(
-                    "UI surfaces ready (HUD, TopBar, Control Center, Dock, FolderStack, Overview, Screenshot, DWM Preview, Search, Launchpad, Projection, Switcher; Settings lazy)"
+                    "UI surfaces ready (HUD, TopBar, Control Center, Dock, FolderStack, Overview, Screenshot, DWM Preview, Search, Projection, Switcher; Settings lazy)"
                 );
                 (
                     Some(d2d),
@@ -458,7 +405,6 @@ fn main() {
                     overview,
                     toast,
                     search,
-                    launcher,
                     projection,
                     switcher,
                     screenshot,
@@ -468,7 +414,7 @@ fn main() {
                 warn!(error = %err, "failed to create Direct2D context; continuing headless");
                 (
                     None, None, None, None, None, None, None, None, None, None, None, None, None,
-                    None, None,
+                    None,
                 )
             }
         };
@@ -481,6 +427,7 @@ fn main() {
         *cell.borrow_mut() = Some(ShellRuntime {
             coordinator_hwnd,
             config_path: paths.config_file.clone(),
+            hotkeys,
             d2d: d2d_opt,
             state,
             taskbar,
@@ -495,7 +442,6 @@ fn main() {
             topbar,
             dock,
             search,
-            launcher,
             projection,
             switcher,
             screenshot,
@@ -507,12 +453,24 @@ fn main() {
             _toast: toast,
             _tray_proxy: tray_proxy,
             notif_baseline_ready: false,
+            notif_started_filetime: platform::notifications::current_filetime(),
             seen_notif_ids: std::collections::HashSet::new(),
             last_fullscreen_ids: Vec::new(),
             brightness_initialized: false,
             bus,
             rx,
         });
+    });
+
+    // Show first-run welcome card once when onboarding has not yet been completed.
+    RUNTIME.with(|cell| {
+        if let Some(rt) = cell.borrow().as_ref() {
+            if !rt.state.config.general.onboarding_completed {
+                if let Some(d2d) = rt.d2d.as_ref() {
+                    ui::onboarding::open_onboarding(d2d.clone(), rt.bus.clone(), &rt.state);
+                }
+            }
+        }
     });
 
     // 10. Zero-idle-CPU Win32 message loop.
@@ -539,17 +497,85 @@ fn main() {
         }
     }
     SettingsWindow::close();
-    hotkeys.unregister_all(coordinator_hwnd);
+    RUNTIME.with(|cell| {
+        if let Some(mut rt) = cell.borrow_mut().take() {
+            rt.hotkeys.unregister_all(coordinator_hwnd);
+        }
+    });
     unsafe {
         let _ = DestroyWindow(coordinator_hwnd);
     }
-    RUNTIME.with(|cell| {
-        let _ = cell.borrow_mut().take();
-    });
     COORD_BUS.with(|cell| {
         let _ = cell.borrow_mut().take();
     });
     info!("HazelDeck exited cleanly");
+}
+
+fn register_all_hotkeys(hwnd: HWND, hotkeys: &mut HotkeyManager, config: &Config) {
+    hotkeys.unregister_all(hwnd);
+    if let Err(err) = hotkeys.register(hwnd, HotkeyId::Recovery, &config.hotkeys.recovery) {
+        warn!(error = %err, "failed to register recovery hotkey");
+    }
+    if !config.hotkeys.search.trim().is_empty() {
+        if let Err(err) = hotkeys.register(hwnd, HotkeyId::Search, &config.hotkeys.search) {
+            warn!(error = %err, "failed to register Search hotkey");
+        }
+    }
+    if config.overview.enabled && !config.hotkeys.overview.trim().is_empty() {
+        if let Err(err) = hotkeys.register(hwnd, HotkeyId::Overview, &config.hotkeys.overview) {
+            warn!(error = %err, "failed to register Overview hotkey");
+        }
+    }
+    if config.screenshot.enabled {
+        for (id, spec, label) in [
+            (
+                HotkeyId::ScreenshotFull,
+                &config.hotkeys.screenshot_fullscreen,
+                "ScreenshotFull",
+            ),
+            (
+                HotkeyId::ScreenshotRegion,
+                &config.hotkeys.screenshot_region,
+                "ScreenshotRegion",
+            ),
+            (
+                HotkeyId::ScreenshotToolbar,
+                &config.hotkeys.screenshot_toolbar,
+                "ScreenshotToolbar",
+            ),
+        ] {
+            let trimmed = spec.trim();
+            let handled_by_hook = trimmed.eq_ignore_ascii_case("Win+Shift+3")
+                || trimmed.eq_ignore_ascii_case("Win+Shift+4")
+                || trimmed.eq_ignore_ascii_case("Win+Shift+5");
+            if !trimmed.is_empty() && !handled_by_hook {
+                if let Err(err) = hotkeys.register(hwnd, id, trimmed) {
+                    warn!(error = %err, hotkey = label, "failed to register Screenshot hotkey");
+                }
+            }
+        }
+    }
+    for (id, spec, label) in [
+        (HotkeyId::SnapLeft, &config.hotkeys.snap_left, "SnapLeft"),
+        (HotkeyId::SnapRight, &config.hotkeys.snap_right, "SnapRight"),
+        (HotkeyId::SnapUp, &config.hotkeys.snap_up, "SnapUp"),
+        (HotkeyId::SnapDown, &config.hotkeys.snap_down, "SnapDown"),
+        (HotkeyId::SnapCenter, &config.hotkeys.snap_center, "SnapCenter"),
+        (HotkeyId::SnapTopLeft, &config.hotkeys.snap_top_left, "SnapTopLeft"),
+        (HotkeyId::SnapTopRight, &config.hotkeys.snap_top_right, "SnapTopRight"),
+        (HotkeyId::SnapBottomLeft, &config.hotkeys.snap_bottom_left, "SnapBottomLeft"),
+        (HotkeyId::SnapBottomRight, &config.hotkeys.snap_bottom_right, "SnapBottomRight"),
+        (HotkeyId::SnapRestore, &config.hotkeys.snap_restore, "SnapRestore"),
+        (HotkeyId::SnapNextMonitor, &config.hotkeys.snap_next_monitor, "SnapNextMonitor"),
+        (HotkeyId::SnapPrevMonitor, &config.hotkeys.snap_prev_monitor, "SnapPrevMonitor"),
+    ] {
+        let trimmed = spec.trim();
+        if !trimmed.is_empty() {
+            if let Err(err) = hotkeys.register(hwnd, id, trimmed) {
+                warn!(error = %err, hotkey = label, "failed to register Window Snap hotkey");
+            }
+        }
+    }
 }
 
 fn install_panic_hook() {
@@ -711,10 +737,6 @@ unsafe extern "system" fn coordinator_wndproc(
                         bus.emit(ShellEvent::Platform(PlatformEvent::HotkeyPressed(
                             HotkeyId::Search,
                         )));
-                    } else if id == HotkeyId::Launcher as i32 {
-                        bus.emit(ShellEvent::Platform(PlatformEvent::HotkeyPressed(
-                            HotkeyId::Launcher,
-                        )));
                     } else if id == HotkeyId::Overview as i32 {
                         bus.emit(ShellEvent::Platform(PlatformEvent::HotkeyPressed(
                             HotkeyId::Overview,
@@ -731,6 +753,54 @@ unsafe extern "system" fn coordinator_wndproc(
                         bus.emit(ShellEvent::Platform(PlatformEvent::HotkeyPressed(
                             HotkeyId::ScreenshotToolbar,
                         )));
+                    } else if id == HotkeyId::SnapLeft as i32 {
+                        bus.emit(ShellEvent::Platform(PlatformEvent::HotkeyPressed(
+                            HotkeyId::SnapLeft,
+                        )));
+                    } else if id == HotkeyId::SnapRight as i32 {
+                        bus.emit(ShellEvent::Platform(PlatformEvent::HotkeyPressed(
+                            HotkeyId::SnapRight,
+                        )));
+                    } else if id == HotkeyId::SnapUp as i32 {
+                        bus.emit(ShellEvent::Platform(PlatformEvent::HotkeyPressed(
+                            HotkeyId::SnapUp,
+                        )));
+                    } else if id == HotkeyId::SnapDown as i32 {
+                        bus.emit(ShellEvent::Platform(PlatformEvent::HotkeyPressed(
+                            HotkeyId::SnapDown,
+                        )));
+                    } else if id == HotkeyId::SnapCenter as i32 {
+                        bus.emit(ShellEvent::Platform(PlatformEvent::HotkeyPressed(
+                            HotkeyId::SnapCenter,
+                        )));
+                    } else if id == HotkeyId::SnapTopLeft as i32 {
+                        bus.emit(ShellEvent::Platform(PlatformEvent::HotkeyPressed(
+                            HotkeyId::SnapTopLeft,
+                        )));
+                    } else if id == HotkeyId::SnapTopRight as i32 {
+                        bus.emit(ShellEvent::Platform(PlatformEvent::HotkeyPressed(
+                            HotkeyId::SnapTopRight,
+                        )));
+                    } else if id == HotkeyId::SnapBottomLeft as i32 {
+                        bus.emit(ShellEvent::Platform(PlatformEvent::HotkeyPressed(
+                            HotkeyId::SnapBottomLeft,
+                        )));
+                    } else if id == HotkeyId::SnapBottomRight as i32 {
+                        bus.emit(ShellEvent::Platform(PlatformEvent::HotkeyPressed(
+                            HotkeyId::SnapBottomRight,
+                        )));
+                    } else if id == HotkeyId::SnapRestore as i32 {
+                        bus.emit(ShellEvent::Platform(PlatformEvent::HotkeyPressed(
+                            HotkeyId::SnapRestore,
+                        )));
+                    } else if id == HotkeyId::SnapNextMonitor as i32 {
+                        bus.emit(ShellEvent::Platform(PlatformEvent::HotkeyPressed(
+                            HotkeyId::SnapNextMonitor,
+                        )));
+                    } else if id == HotkeyId::SnapPrevMonitor as i32 {
+                        bus.emit(ShellEvent::Platform(PlatformEvent::HotkeyPressed(
+                            HotkeyId::SnapPrevMonitor,
+                        )));
                     }
                 }
             });
@@ -739,6 +809,8 @@ unsafe extern "system" fn coordinator_wndproc(
         WM_CLIPBOARDUPDATE => {
             if let Some(txt) = read_text_from_clipboard() {
                 index::clipboard::record_clipboard_text(txt);
+            } else if let Some(dib) = index::clipboard::read_dib_from_clipboard() {
+                index::clipboard::record_clipboard_dib(dib);
             }
             LRESULT(0)
         }
@@ -751,6 +823,13 @@ unsafe extern "system" fn coordinator_wndproc(
             LRESULT(0)
         }
         WM_SETTINGCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+            RUNTIME.with(|cell| {
+                if let Ok(borrow) = cell.try_borrow() {
+                    if let Some(rt) = borrow.as_ref() {
+                        ui::anim::refresh_reduced_motion(rt.state.config.general.reduced_motion);
+                    }
+                }
+            });
             let snapshot = query_system_theme();
             COORD_BUS.with(|cell| {
                 if let Some(bus) = cell.borrow().as_ref() {
@@ -883,6 +962,24 @@ fn drain_and_apply_events() {
                 )
                 | ShellEvent::Platform(PlatformEvent::MonitorsChanged) => {
                     check_fullscreen_now = true;
+                    if matches!(
+                        event,
+                        ShellEvent::Window(crate::ipc::WindowEvent::DestroyedOrHidden { .. })
+                    ) && TopBarFlyouts::is_tray_open()
+                    {
+                        crate::platform::tray::refresh_tray_apps_async(rt.bus.clone());
+                    }
+                    if let ShellEvent::Window(crate::ipc::WindowEvent::MovedOrResized { hwnd }) =
+                        event
+                    {
+                        if rt.state.config.hotkeys.snap_drag_zones {
+                            platform::snap::maybe_snap_after_drag(
+                                hwnd,
+                                &rt.state.monitors,
+                                rt.state.config.hotkeys.snap_gap_dip as i32,
+                            );
+                        }
+                    }
                 }
                 ShellEvent::RecoveryRequested => {
                     warn!("recovery hotkey triggered (Ctrl+Alt+Shift+R)");
@@ -896,7 +993,6 @@ fn drain_and_apply_events() {
                     TopBarFlyouts::hide();
                     ToastSurface::hide();
                     SearchSurface::hide();
-                    LauncherSurface::hide();
                     ProjectionSurface::hide();
                     SwitcherSurface::hide();
                     SettingsWindow::close();
@@ -1049,9 +1145,9 @@ fn drain_and_apply_events() {
                                 search.show(&rt.state);
                             }
                         }
-                        UiAction::ToggleLauncher => {
-                            if let Some(launcher) = rt.launcher.as_ref() {
-                                launcher.toggle(&rt.state);
+                        UiAction::ToggleSearch => {
+                            if let Some(search) = rt.search.as_ref() {
+                                search.toggle(&rt.state);
                             }
                         }
                         UiAction::ToggleControlCenter {
@@ -1152,6 +1248,9 @@ fn drain_and_apply_events() {
                         UiAction::ToggleEnergySaver => {
                             rt.smtc.send(MediaSmtcCmd::ToggleEnergySaver);
                         }
+                        UiAction::RefreshPowerState => {
+                            combined_inv = combined_inv.union(UiInvalidation::TOPBAR);
+                        }
                         UiAction::ToggleAirplaneMode => {
                             rt.smtc.send(MediaSmtcCmd::ToggleAirplaneMode);
                         }
@@ -1241,6 +1340,177 @@ fn drain_and_apply_events() {
                                     rt.config_path.clone(),
                                 );
                             }
+                        }
+                        UiAction::DailyLogAdd {
+                            date,
+                            description,
+                            from_minute,
+                            to_minute,
+                            duration_minutes,
+                        } => {
+                            rt.state.daily_log.add_entry(
+                                date.clone(),
+                                description.clone(),
+                                *from_minute,
+                                *to_minute,
+                                *duration_minutes,
+                            );
+                            let dlog_path = daily_log::daily_log_path_for_config(&rt.config_path);
+                            if let Err(err) = rt.state.daily_log.save_atomic(&dlog_path) {
+                                warn!(error = %err, "failed to save daily_log.toml");
+                            }
+                            if let Some(tb) = rt.topbar.as_ref() {
+                                tb.sync_monitors_and_state(&rt.state);
+                            }
+                            TopBarFlyouts::sync_state(&rt.state);
+                        }
+                        UiAction::DailyLogUpdate {
+                            id,
+                            description,
+                            from_minute,
+                            to_minute,
+                            duration_minutes,
+                        } => {
+                            if rt.state.daily_log.update_entry(
+                                *id,
+                                description.clone(),
+                                *from_minute,
+                                *to_minute,
+                                *duration_minutes,
+                            ) {
+                                let dlog_path =
+                                    daily_log::daily_log_path_for_config(&rt.config_path);
+                                if let Err(err) = rt.state.daily_log.save_atomic(&dlog_path) {
+                                    warn!(error = %err, "failed to save daily_log.toml");
+                                }
+                                if let Some(tb) = rt.topbar.as_ref() {
+                                    tb.sync_monitors_and_state(&rt.state);
+                                }
+                                TopBarFlyouts::sync_state(&rt.state);
+                            }
+                        }
+                        UiAction::DailyLogDelete(id) => {
+                            if rt.state.daily_log.delete_entry(*id) {
+                                let dlog_path =
+                                    daily_log::daily_log_path_for_config(&rt.config_path);
+                                if let Err(err) = rt.state.daily_log.save_atomic(&dlog_path) {
+                                    warn!(error = %err, "failed to save daily_log.toml");
+                                }
+                                if let Some(tb) = rt.topbar.as_ref() {
+                                    tb.sync_monitors_and_state(&rt.state);
+                                }
+                                TopBarFlyouts::sync_state(&rt.state);
+                            }
+                        }
+                        UiAction::DailyLogSetWorkingHours(hours) => {
+                            let clamped = hours.clamp(0.5, 24.0);
+                            rt.state.config.daily_log.default_working_hours = clamped;
+                            if let Err(err) =
+                                config::write_atomic(&rt.config_path, &rt.state.config)
+                            {
+                                warn!(error = %err, "failed to save config.toml");
+                            }
+                            if let Some(tb) = rt.topbar.as_ref() {
+                                tb.sync_monitors_and_state(&rt.state);
+                            }
+                            TopBarFlyouts::sync_state(&rt.state);
+                        }
+                        UiAction::OpenDailyLogSettings => {
+                            TopBarFlyouts::hide();
+                            if let Some(d2d) = rt.d2d.as_ref() {
+                                SettingsWindow::open_daily_log(
+                                    d2d.clone(),
+                                    rt.bus.clone(),
+                                    &rt.state,
+                                    rt.config_path.clone(),
+                                );
+                            }
+                        }
+                        UiAction::ToggleTodoFlyout {
+                            anchor_x_px,
+                            topbar_bottom_px,
+                            monitor_id,
+                        } => {
+                            if let Some(mon) = rt
+                                .state
+                                .monitors
+                                .iter()
+                                .find(|m| m.id == *monitor_id)
+                                .or_else(|| rt.state.monitors.first())
+                                .cloned()
+                            {
+                                TopBarFlyouts::toggle_todo(
+                                    *anchor_x_px,
+                                    *topbar_bottom_px,
+                                    &mon,
+                                    &rt.state,
+                                );
+                            }
+                        }
+                        UiAction::TodoAdd {
+                            title,
+                            priority,
+                            due_date,
+                        } => {
+                            if rt
+                                .state
+                                .todo
+                                .add_item(title.clone(), *priority, due_date.clone())
+                                .is_some()
+                            {
+                                let tpath = todo::todo_path_for_config(&rt.config_path);
+                                if let Err(err) = rt.state.todo.save_atomic(&tpath) {
+                                    warn!(error = %err, "failed to save todos.toml");
+                                }
+                                combined_inv = combined_inv.union(UiInvalidation::TOPBAR);
+                                TopBarFlyouts::sync_state(&rt.state);
+                            }
+                        }
+                        UiAction::TodoToggle(id) => {
+                            if rt.state.todo.toggle_item(*id) {
+                                let tpath = todo::todo_path_for_config(&rt.config_path);
+                                if let Err(err) = rt.state.todo.save_atomic(&tpath) {
+                                    warn!(error = %err, "failed to save todos.toml");
+                                }
+                                combined_inv = combined_inv.union(UiInvalidation::TOPBAR);
+                                TopBarFlyouts::sync_state(&rt.state);
+                            }
+                        }
+                        UiAction::TodoCyclePriority(id) => {
+                            if rt.state.todo.cycle_priority(*id) {
+                                let tpath = todo::todo_path_for_config(&rt.config_path);
+                                if let Err(err) = rt.state.todo.save_atomic(&tpath) {
+                                    warn!(error = %err, "failed to save todos.toml");
+                                }
+                                TopBarFlyouts::sync_state(&rt.state);
+                            }
+                        }
+                        UiAction::TodoDelete(id) => {
+                            if rt.state.todo.delete_item(*id) {
+                                let tpath = todo::todo_path_for_config(&rt.config_path);
+                                if let Err(err) = rt.state.todo.save_atomic(&tpath) {
+                                    warn!(error = %err, "failed to save todos.toml");
+                                }
+                                combined_inv = combined_inv.union(UiInvalidation::TOPBAR);
+                                TopBarFlyouts::sync_state(&rt.state);
+                            }
+                        }
+                        UiAction::TodoClearCompleted => {
+                            if rt.state.todo.clear_completed() > 0 {
+                                let tpath = todo::todo_path_for_config(&rt.config_path);
+                                if let Err(err) = rt.state.todo.save_atomic(&tpath) {
+                                    warn!(error = %err, "failed to save todos.toml");
+                                }
+                                combined_inv = combined_inv.union(UiInvalidation::TOPBAR);
+                                TopBarFlyouts::sync_state(&rt.state);
+                            }
+                        }
+                        UiAction::OpenTodoFile => {
+                            let tpath = todo::todo_path_for_config(&rt.config_path);
+                            if !tpath.exists() {
+                                let _ = rt.state.todo.save_atomic(&tpath);
+                            }
+                            platform::win_events::launch_path(&tpath.to_string_lossy());
                         }
                         UiAction::ToggleNotifications {
                             anchor_x_px,
@@ -1347,7 +1617,17 @@ fn drain_and_apply_events() {
                             if let Some(h) = hwnd {
                                 activate_window(*h);
                             } else if !exe_path.is_empty() {
-                                deferred_launches.push(DeferredLaunch::Path(exe_path.clone()));
+                                let target = if platform::win_events::is_windows_apps_package_path(
+                                    exe_path,
+                                ) {
+                                    platform::win_events::resolve_windows_apps_to_shell_uri(
+                                        exe_path,
+                                    )
+                                    .unwrap_or_else(|| exe_path.clone())
+                                } else {
+                                    exe_path.clone()
+                                };
+                                deferred_launches.push(DeferredLaunch::Path(target));
                             }
                         }
                         UiAction::TrayContextMenu {
@@ -1404,6 +1684,15 @@ fn drain_and_apply_events() {
                                     .push(DeferredLaunch::Path("ms-settings:taskbar".to_string()));
                             }
                         }
+                        UiAction::QuitTrayApp { app_key } => {
+                            TopBarFlyouts::remove_tray_app(app_key);
+                            crate::platform::tray::quit_tray_app(app_key);
+                        }
+                        UiAction::RefreshTrayFlyout => {
+                            if TopBarFlyouts::is_tray_open() {
+                                crate::platform::tray::refresh_tray_apps_async(rt.bus.clone());
+                            }
+                        }
                         UiAction::OpenTraySettings => {
                             TopBarFlyouts::hide();
                             deferred_launches
@@ -1435,6 +1724,13 @@ fn drain_and_apply_events() {
                             rt.media_hw
                                 .send(HwCommand::SetDefaultAudioOutput(device_id.clone()));
                         }
+                        UiAction::SetDefaultAudioInput(device_id) => {
+                            rt.media_hw
+                                .send(HwCommand::SetDefaultAudioInput(device_id.clone()));
+                        }
+                        UiAction::ToggleMicMute => {
+                            rt.media_hw.send(HwCommand::ToggleMicMute);
+                        }
                         UiAction::SetAppVolume { session_id, level } => {
                             rt.media_hw.send(HwCommand::SetAppVolume {
                                 session_id: session_id.clone(),
@@ -1453,16 +1749,23 @@ fn drain_and_apply_events() {
                             id,
                             primary_id,
                             app_name,
-                            launch_url,
+                            launch_args,
+                            activation_type,
                         } => {
-                            if let Some(target) = resolve_notification_target(
+                            let fallback = resolve_notification_target(
                                 &rt.state,
                                 primary_id,
                                 app_name,
-                                launch_url.as_deref(),
-                            ) {
-                                deferred_launches.push(target);
-                            }
+                                launch_args.as_deref(),
+                                activation_type.as_deref(),
+                            )
+                            .map(Box::new);
+                            deferred_launches.push(DeferredLaunch::ToastNotification {
+                                primary_id: primary_id.clone(),
+                                launch_args: launch_args.clone(),
+                                activation_type: activation_type.clone(),
+                                fallback,
+                            });
                             rt.notifications.send(NotificationCmd::Dismiss(*id));
                         }
                         UiAction::ClearAllNotifications => {
@@ -1483,7 +1786,8 @@ fn drain_and_apply_events() {
                                 body: "Incoming Windows notifications will appear here.".to_string(),
                                 time_label: "preview".to_string(),
                                 arrival_filetime: 0,
-                                launch_url: None,
+                                launch_args: None,
+                                activation_type: None,
                             };
                             ToastSurface::push_notification(sample, true, Some(*pos), &rt.state);
                         }
@@ -1541,108 +1845,19 @@ fn drain_and_apply_events() {
                                 );
                             }
                         }
+                        UiAction::ShowOnboarding => {
+                            if let Some(d2d) = rt.d2d.as_ref() {
+                                ui::onboarding::open_onboarding(
+                                    d2d.clone(),
+                                    rt.bus.clone(),
+                                    &rt.state,
+                                );
+                            }
+                        }
                         UiAction::RequestIconsForPaths(paths) => {
                             for path in paths {
                                 rt.state.request_icon_for_path(path);
                             }
-                        }
-                        UiAction::LauncherHideApp(app_key) => {
-                            let key = app_key.to_ascii_lowercase();
-                            if !rt
-                                .state
-                                .config
-                                .launcher
-                                .hidden_apps
-                                .iter()
-                                .any(|k| k.eq_ignore_ascii_case(&key))
-                            {
-                                rt.state.config.launcher.hidden_apps.push(key.clone());
-                                for folder in &mut rt.state.config.launcher.folders {
-                                    folder.apps.retain(|k| !k.eq_ignore_ascii_case(&key));
-                                }
-                                rt.state.config.launcher.folders.retain(|f| !f.apps.is_empty());
-                                let _ = config::write_atomic(&rt.config_path, &rt.state.config);
-                                combined_inv = combined_inv.union(UiInvalidation::LAUNCHER);
-                            }
-                        }
-                        UiAction::LauncherCreateFolder { name, app_keys } => {
-                            let clean_keys: Vec<String> = app_keys
-                                .iter()
-                                .map(|k| k.to_ascii_lowercase())
-                                .collect();
-                            for folder in &mut rt.state.config.launcher.folders {
-                                folder
-                                    .apps
-                                    .retain(|k| !clean_keys.iter().any(|c| c.eq_ignore_ascii_case(k)));
-                            }
-                            rt.state.config.launcher.folders.retain(|f| !f.apps.is_empty());
-                            if !clean_keys.is_empty() {
-                                rt.state.config.launcher.folders.push(
-                                    config::LauncherFolderConfig {
-                                        name: name.clone(),
-                                        apps: clean_keys,
-                                    },
-                                );
-                            }
-                            let _ = config::write_atomic(&rt.config_path, &rt.state.config);
-                            combined_inv = combined_inv.union(UiInvalidation::LAUNCHER);
-                        }
-                        UiAction::LauncherAddToFolder {
-                            folder_name,
-                            app_key,
-                        } => {
-                            let key = app_key.to_ascii_lowercase();
-                            for folder in &mut rt.state.config.launcher.folders {
-                                folder.apps.retain(|k| !k.eq_ignore_ascii_case(&key));
-                            }
-                            if let Some(target) = rt
-                                .state
-                                .config
-                                .launcher
-                                .folders
-                                .iter_mut()
-                                .find(|f| f.name.eq_ignore_ascii_case(folder_name))
-                            {
-                                target.apps.push(key);
-                            } else {
-                                rt.state.config.launcher.folders.push(
-                                    config::LauncherFolderConfig {
-                                        name: folder_name.clone(),
-                                        apps: vec![key],
-                                    },
-                                );
-                            }
-                            rt.state.config.launcher.folders.retain(|f| !f.apps.is_empty());
-                            let _ = config::write_atomic(&rt.config_path, &rt.state.config);
-                            combined_inv = combined_inv.union(UiInvalidation::LAUNCHER);
-                        }
-                        UiAction::LauncherRemoveFromFolder {
-                            folder_name,
-                            app_key,
-                        } => {
-                            let key = app_key.to_ascii_lowercase();
-                            if let Some(target) = rt
-                                .state
-                                .config
-                                .launcher
-                                .folders
-                                .iter_mut()
-                                .find(|f| f.name.eq_ignore_ascii_case(folder_name))
-                            {
-                                target.apps.retain(|k| !k.eq_ignore_ascii_case(&key));
-                            }
-                            rt.state.config.launcher.folders.retain(|f| !f.apps.is_empty());
-                            let _ = config::write_atomic(&rt.config_path, &rt.state.config);
-                            combined_inv = combined_inv.union(UiInvalidation::LAUNCHER);
-                        }
-                        UiAction::LauncherDeleteFolder(folder_name) => {
-                            rt.state
-                                .config
-                                .launcher
-                                .folders
-                                .retain(|f| !f.name.eq_ignore_ascii_case(folder_name));
-                            let _ = config::write_atomic(&rt.config_path, &rt.state.config);
-                            combined_inv = combined_inv.union(UiInvalidation::LAUNCHER);
                         }
                         UiAction::PinDroppedFolder(path) => {
                             let already = rt
@@ -1762,9 +1977,19 @@ fn drain_and_apply_events() {
 
             let inv = rt.state.apply_event(&event);
             combined_inv = combined_inv.union(inv);
+            if inv.contains(UiInvalidation::DOCK) || inv.contains(UiInvalidation::SWITCHER) {
+                let win_snap: Vec<(isize, String, String)> = rt
+                    .state
+                    .windows
+                    .iter()
+                    .map(|(hwnd, info)| (*hwnd, info.title.clone(), info.app_key.clone()))
+                    .collect();
+                index::worker::update_open_windows_snapshot(win_snap);
+            }
 
             match event {
                 ShellEvent::ConfigReloaded(_) => {
+                    ui::anim::refresh_reduced_motion(rt.state.config.general.reduced_motion);
                     platform::startup::sync_start_with_windows(
                         rt.state.config.general.start_with_windows,
                     );
@@ -1799,17 +2024,13 @@ fn drain_and_apply_events() {
                     if let Some(ss) = rt.screenshot.as_ref() {
                         ss.sync_config(&rt.state);
                     }
+                    register_all_hotkeys(rt.coordinator_hwnd, &mut rt.hotkeys, &rt.state.config);
                     SettingsWindow::sync_state(&rt.state);
                     info!("applied hot-reloaded config.toml");
                 }
                 ShellEvent::Platform(PlatformEvent::HotkeyPressed(HotkeyId::Search)) => {
                     if let Some(search) = rt.search.as_ref() {
                         search.toggle(&rt.state);
-                    }
-                }
-                ShellEvent::Platform(PlatformEvent::HotkeyPressed(HotkeyId::Launcher)) => {
-                    if let Some(launcher) = rt.launcher.as_ref() {
-                        launcher.toggle(&rt.state);
                     }
                 }
                 ShellEvent::Platform(PlatformEvent::HotkeyPressed(HotkeyId::Overview)) => {
@@ -1829,6 +2050,86 @@ fn drain_and_apply_events() {
                     if let Some(ss) = rt.screenshot.as_ref() {
                         ss.toggle_toolbar(&rt.state);
                     }
+                }
+                ShellEvent::Platform(PlatformEvent::HotkeyPressed(HotkeyId::SnapLeft)) => {
+                    platform::snap::snap_foreground_window(
+                        platform::snap::SnapZone::LeftHalf,
+                        &rt.state.monitors,
+                        rt.state.config.hotkeys.snap_gap_dip as i32,
+                    );
+                }
+                ShellEvent::Platform(PlatformEvent::HotkeyPressed(HotkeyId::SnapRight)) => {
+                    platform::snap::snap_foreground_window(
+                        platform::snap::SnapZone::RightHalf,
+                        &rt.state.monitors,
+                        rt.state.config.hotkeys.snap_gap_dip as i32,
+                    );
+                }
+                ShellEvent::Platform(PlatformEvent::HotkeyPressed(HotkeyId::SnapUp)) => {
+                    platform::snap::snap_foreground_window(
+                        platform::snap::SnapZone::Maximize,
+                        &rt.state.monitors,
+                        rt.state.config.hotkeys.snap_gap_dip as i32,
+                    );
+                }
+                ShellEvent::Platform(PlatformEvent::HotkeyPressed(HotkeyId::SnapDown)) => {
+                    platform::snap::snap_foreground_window(
+                        platform::snap::SnapZone::BottomHalf,
+                        &rt.state.monitors,
+                        rt.state.config.hotkeys.snap_gap_dip as i32,
+                    );
+                }
+                ShellEvent::Platform(PlatformEvent::HotkeyPressed(HotkeyId::SnapCenter)) => {
+                    platform::snap::snap_foreground_window(
+                        platform::snap::SnapZone::Center,
+                        &rt.state.monitors,
+                        rt.state.config.hotkeys.snap_gap_dip as i32,
+                    );
+                }
+                ShellEvent::Platform(PlatformEvent::HotkeyPressed(HotkeyId::SnapTopLeft)) => {
+                    platform::snap::snap_foreground_window(
+                        platform::snap::SnapZone::TopLeftQuarter,
+                        &rt.state.monitors,
+                        rt.state.config.hotkeys.snap_gap_dip as i32,
+                    );
+                }
+                ShellEvent::Platform(PlatformEvent::HotkeyPressed(HotkeyId::SnapTopRight)) => {
+                    platform::snap::snap_foreground_window(
+                        platform::snap::SnapZone::TopRightQuarter,
+                        &rt.state.monitors,
+                        rt.state.config.hotkeys.snap_gap_dip as i32,
+                    );
+                }
+                ShellEvent::Platform(PlatformEvent::HotkeyPressed(HotkeyId::SnapBottomLeft)) => {
+                    platform::snap::snap_foreground_window(
+                        platform::snap::SnapZone::BottomLeftQuarter,
+                        &rt.state.monitors,
+                        rt.state.config.hotkeys.snap_gap_dip as i32,
+                    );
+                }
+                ShellEvent::Platform(PlatformEvent::HotkeyPressed(HotkeyId::SnapBottomRight)) => {
+                    platform::snap::snap_foreground_window(
+                        platform::snap::SnapZone::BottomRightQuarter,
+                        &rt.state.monitors,
+                        rt.state.config.hotkeys.snap_gap_dip as i32,
+                    );
+                }
+                ShellEvent::Platform(PlatformEvent::HotkeyPressed(HotkeyId::SnapRestore)) => {
+                    platform::snap::restore_foreground_window();
+                }
+                ShellEvent::Platform(PlatformEvent::HotkeyPressed(HotkeyId::SnapNextMonitor)) => {
+                    platform::snap::throw_foreground_window(
+                        1,
+                        &rt.state.monitors,
+                        rt.state.config.hotkeys.snap_gap_dip as i32,
+                    );
+                }
+                ShellEvent::Platform(PlatformEvent::HotkeyPressed(HotkeyId::SnapPrevMonitor)) => {
+                    platform::snap::throw_foreground_window(
+                        -1,
+                        &rt.state.monitors,
+                        rt.state.config.hotkeys.snap_gap_dip as i32,
+                    );
                 }
                 ShellEvent::SearchResults { query_id, results } => {
                     if let Some(search) = rt.search.as_ref() {
@@ -1861,8 +2162,7 @@ fn drain_and_apply_events() {
                     combined_inv = combined_inv
                         .union(UiInvalidation::MONITORS)
                         .union(UiInvalidation::TOPBAR)
-                        .union(UiInvalidation::DOCK)
-                        .union(UiInvalidation::LAUNCHER);
+                        .union(UiInvalidation::DOCK);
                 }
                 ShellEvent::Platform(PlatformEvent::ExplorerRestarted) => {
                     info!("Explorer.exe restart detected (TaskbarCreated); reasserting AppBars and taskbar state");
@@ -1939,16 +2239,44 @@ fn drain_and_apply_events() {
                             rt.seen_notif_ids.insert(item.id);
                         }
                     } else {
+                        const TOAST_MAX_AGE_100NS: u64 = 60 * 10_000_000;
+                        const STARTUP_GRACE_100NS: u64 = 15 * 10_000_000;
+                        let now_ft = platform::notifications::current_filetime();
+                        let min_ft = rt
+                            .notif_started_filetime
+                            .saturating_sub(STARTUP_GRACE_100NS);
                         let mut new_items: Vec<crate::ipc::NotificationItem> = Vec::new();
                         for item in &snap.items {
                             if rt.seen_notif_ids.insert(item.id) {
-                                new_items.push(item.clone());
+                                // Only pop a live toast banner for genuinely recent notifications;
+                                // old items that slide into the SQLite LIMIT 40 window (or arrive
+                                // after a transient startup DB lock) stay in history without popping.
+                                let is_recent = item.arrival_filetime >= min_ft
+                                    && now_ft.saturating_sub(item.arrival_filetime)
+                                        <= TOAST_MAX_AGE_100NS;
+                                if is_recent {
+                                    new_items.push(item.clone());
+                                }
                             }
                         }
                         // Push oldest-first so newest sits on top of the stack
                         for item in new_items.into_iter().rev() {
                             ToastSurface::push_notification(item, false, None, &rt.state);
                         }
+                    }
+                }
+                ShellEvent::TrayAppsUpdated(items) => {
+                    if TopBarFlyouts::is_tray_open() {
+                        for item in &items {
+                            if !item.exe_path.is_empty() {
+                                rt.state.request_icon_for_path_with_hwnd(
+                                    &item.app_key,
+                                    &item.exe_path,
+                                    item.hwnd.unwrap_or(0),
+                                );
+                            }
+                        }
+                        TopBarFlyouts::update_tray_apps(items, &rt.state);
                     }
                 }
                 ShellEvent::AudioMixerChanged(_) | ShellEvent::IconReady(_) => {
@@ -2038,14 +2366,10 @@ fn drain_and_apply_events() {
             }
         }
 
-        if combined_inv.contains(UiInvalidation::LAUNCHER)
-            || combined_inv.contains(UiInvalidation::DOCK)
+        if combined_inv.contains(UiInvalidation::DOCK)
             || combined_inv.contains(UiInvalidation::MONITORS)
             || combined_inv.contains(UiInvalidation::THEME)
         {
-            if let Some(launcher) = rt.launcher.as_ref() {
-                launcher.sync_state(&rt.state);
-            }
             if let Some(search) = rt.search.as_ref() {
                 search.sync_icons(&rt.state);
             }
@@ -2060,6 +2384,32 @@ fn drain_and_apply_events() {
             match launch {
                 DeferredLaunch::Window(hwnd) => activate_window(hwnd),
                 DeferredLaunch::Path(path) => launch_path(&path),
+                DeferredLaunch::ToastNotification {
+                    primary_id,
+                    launch_args,
+                    activation_type,
+                    fallback,
+                } => {
+                    std::thread::Builder::new()
+                        .name("hazeldeck-toast-activate".to_string())
+                        .spawn(move || {
+                            let ok = platform::notifications::activate_toast_native(
+                                &primary_id,
+                                launch_args.as_deref(),
+                                activation_type.as_deref(),
+                            );
+                            if !ok {
+                                if let Some(fb) = fallback {
+                                    match *fb {
+                                        DeferredLaunch::Window(hwnd) => activate_window(hwnd),
+                                        DeferredLaunch::Path(path) => launch_path(&path),
+                                        DeferredLaunch::ToastNotification { .. } => {}
+                                    }
+                                }
+                            }
+                        })
+                        .ok();
+                }
             }
         }
 
@@ -2163,9 +2513,6 @@ fn reset_all_gpu_targets(rt: &ShellRuntime) {
     if let Some(search) = rt.search.as_ref() {
         search.reset_gpu_target();
     }
-    if let Some(launcher) = rt.launcher.as_ref() {
-        launcher.reset_gpu_target();
-    }
     if let Some(proj) = rt.projection.as_ref() {
         proj.reset_gpu_target();
     }
@@ -2264,18 +2611,33 @@ fn run_profile_bench() {
 enum DeferredLaunch {
     Window(isize),
     Path(String),
+    ToastNotification {
+        primary_id: String,
+        launch_args: Option<String>,
+        activation_type: Option<String>,
+        fallback: Option<Box<DeferredLaunch>>,
+    },
 }
 
 fn resolve_notification_target(
     state: &ShellState,
     primary_id: &str,
     app_name: &str,
-    launch_url: Option<&str>,
+    launch_args: Option<&str>,
+    activation_type: Option<&str>,
 ) -> Option<DeferredLaunch> {
     let pid_lower = primary_id.trim().to_ascii_lowercase();
     let app_lower = app_name.trim().to_ascii_lowercase();
 
-    // 1. If a matching app window is already running, restore and bring it to foreground.
+    // 1. If the toast carries a protocol URI, open it directly so deep links work even when running.
+    if let Some(args) = launch_args {
+        if platform::notifications::is_protocol_uri(args, activation_type) {
+            info!(uri = %args, "opening notification protocol URI");
+            return Some(DeferredLaunch::Path(args.to_string()));
+        }
+    }
+
+    // 2. If a matching app window is already running, restore and bring it to foreground.
     for group in state.mru.groups() {
         let key_lower = group.app_key.to_ascii_lowercase();
         let stem = key_lower.strip_suffix(".exe").unwrap_or(&key_lower);
@@ -2287,12 +2649,6 @@ fn resolve_notification_target(
                 return Some(DeferredLaunch::Window(hwnd));
             }
         }
-    }
-
-    // 2. If the toast carries an explicit HTTP(S) launch URL, open it.
-    if let Some(url) = launch_url {
-        info!(url = %url, "opening notification launch URL");
-        return Some(DeferredLaunch::Path(url.to_string()));
     }
 
     // 3. If PrimaryId is a UWP/Packaged AUMID (contains '!'), launch via shell:AppsFolder.

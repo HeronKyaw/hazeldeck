@@ -512,17 +512,32 @@ fn smtc_worker_loop(bus: EventBus, rx: Receiver<MediaSmtcCmd>, self_tx: Sender<M
                 MediaSmtcCmd::SetPowerMode(mode) => {
                     info!(?mode, "applying Windows power mode");
                     apply_power_mode(mode);
+                    bus.emit(ShellEvent::Ui(crate::ipc::UiAction::RefreshPowerState));
                 }
                 MediaSmtcCmd::ToggleEnergySaver => {
                     let cur = query_battery_status();
                     let enable = !cur.energy_saver;
-                    info!(enable, "toggling Windows Energy Saver");
-                    let thresh = if enable { "100" } else { "20" };
+                    info!(enable, ac_plugged = cur.ac_plugged, percent = cur.percent, "toggling Windows Energy Saver");
+                    let dc_thresh = if enable {
+                        "100"
+                    } else if cur.percent <= 20 {
+                        "0"
+                    } else {
+                        "20"
+                    };
+                    let ac_thresh = if enable { "100" } else { "0" };
                     let _ = run_hidden(
                         "powercfg",
-                        &["/setdcvalueindex", "SCHEME_CURRENT", "SUB_ENERGYSAVER", "ESBATTTHRESHOLD", thresh],
+                        &["/setdcvalueindex", "SCHEME_CURRENT", "SUB_ENERGYSAVER", "ESBATTTHRESHOLD", dc_thresh],
+                    );
+                    let _ = run_hidden(
+                        "powercfg",
+                        &["/setacvalueindex", "SCHEME_CURRENT", "SUB_ENERGYSAVER", "ESBATTTHRESHOLD", ac_thresh],
                     );
                     let _ = run_hidden("powercfg", &["/setactive", "SCHEME_CURRENT"]);
+                    // Give Windows power service a moment to update SystemStatusFlag before UI sync.
+                    std::thread::sleep(Duration::from_millis(120));
+                    bus.emit(ShellEvent::Ui(crate::ipc::UiAction::RefreshPowerState));
                 }
             },
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
@@ -590,15 +605,79 @@ fn smtc_worker_loop(bus: EventBus, rx: Receiver<MediaSmtcCmd>, self_tx: Sender<M
     debug!("SMTC worker stopped");
 }
 
+const GUID_SCHEME_POWER_SAVER: windows::core::GUID =
+    windows::core::GUID::from_u128(0xa1841308_3541_4fab_bc81_f71556f20b4a);
+const GUID_SCHEME_BALANCED: windows::core::GUID =
+    windows::core::GUID::from_u128(0x381b4222_f694_41f0_9685_ff5bb260df2e);
+const GUID_SCHEME_HIGH_PERF: windows::core::GUID =
+    windows::core::GUID::from_u128(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c);
+const GUID_SCHEME_ULTIMATE_PERF: windows::core::GUID =
+    windows::core::GUID::from_u128(0xe9a42b02_d5df_448d_aa00_03f14749eb61);
+
 const GUID_OVERLAY_POWER_SAVER: windows::core::GUID =
     windows::core::GUID::from_u128(0x961cc777_2547_4f9d_8174_7d86181b8a7a);
 const GUID_OVERLAY_BALANCED: windows::core::GUID = windows::core::GUID::from_u128(0);
 const GUID_OVERLAY_HIGH_PERF: windows::core::GUID =
     windows::core::GUID::from_u128(0xded574b5_45a0_4f42_8737_46345c09c238);
 
-/// Queries the active Windows 11 Power Mode via `powrprof.dll!PowerGetActualOverlayScheme`
-/// (with `powercfg /getactivescheme` fallback for classic desktop plans).
+fn query_active_base_scheme() -> Option<windows::core::GUID> {
+    type GetActiveSchemeFn =
+        unsafe extern "system" fn(*const std::ffi::c_void, *mut *mut windows::core::GUID) -> u32;
+    unsafe {
+        let hmod =
+            windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::w!("powrprof.dll"))
+                .ok()?;
+        let res = windows::Win32::System::LibraryLoader::GetProcAddress(
+            hmod,
+            windows::core::s!("PowerGetActiveScheme"),
+        )
+        .and_then(|proc_fn| {
+            let func: GetActiveSchemeFn = std::mem::transmute(proc_fn);
+            let mut ptr: *mut windows::core::GUID = std::ptr::null_mut();
+            if func(std::ptr::null(), &mut ptr) == 0 && !ptr.is_null() {
+                let g = *ptr;
+                let _ = windows::Win32::Foundation::LocalFree(
+                    windows::Win32::Foundation::HLOCAL(ptr.cast()),
+                );
+                Some(g)
+            } else {
+                None
+            }
+        });
+        let _ = windows::Win32::Foundation::FreeLibrary(hmod);
+        res
+    }
+}
+
+/// Queries the active Windows 11 Power Mode.
+/// Inspects the active classic base power scheme first (since Windows 11 ignores overlay
+/// schemes whenever the base plan isn't `Balanced`), then reads `PowerGetActualOverlayScheme`.
 pub fn query_active_power_mode() -> PowerMode {
+    if let Some(base) = query_active_base_scheme() {
+        if base == GUID_SCHEME_POWER_SAVER {
+            return PowerMode::PowerSaver;
+        }
+        if base == GUID_SCHEME_HIGH_PERF || base == GUID_SCHEME_ULTIMATE_PERF {
+            return PowerMode::HighPerformance;
+        }
+        if base != GUID_SCHEME_BALANCED {
+            // Custom OEM scheme (e.g. "Ultimate" / vendor performance plan): inspect friendly name.
+            if let Some(out) = run_hidden("powercfg", &["/getactivescheme"]) {
+                let lower = out.to_ascii_lowercase();
+                if lower.contains("power saver") || lower.contains("eco") {
+                    return PowerMode::PowerSaver;
+                }
+                if lower.contains("high performance")
+                    || lower.contains("ultimate")
+                    || lower.contains("turbo")
+                    || lower.contains("gaming")
+                {
+                    return PowerMode::HighPerformance;
+                }
+            }
+        }
+    }
+
     type GetActualOverlayFn = unsafe extern "system" fn(*mut windows::core::GUID) -> u32;
     unsafe {
         if let Ok(hmod) = windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::w!("powrprof.dll")) {
@@ -633,7 +712,9 @@ pub fn query_active_power_mode() -> PowerMode {
         if lower.contains("a1841308-3541-4fab-bc81-f71556f20b4a") {
             return PowerMode::PowerSaver;
         }
-        if lower.contains("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c") {
+        if lower.contains("8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c")
+            || lower.contains("ultimate")
+        {
             return PowerMode::HighPerformance;
         }
     }
@@ -641,6 +722,8 @@ pub fn query_active_power_mode() -> PowerMode {
 }
 
 fn apply_power_mode(mode: PowerMode) {
+    type SetActiveSchemeFn =
+        unsafe extern "system" fn(*const std::ffi::c_void, *const windows::core::GUID) -> u32;
     type SetActiveOverlayFn = unsafe extern "system" fn(*const windows::core::GUID) -> u32;
     let (overlay_guid, scheme_guid) = match mode {
         PowerMode::PowerSaver => (
@@ -657,11 +740,25 @@ fn apply_power_mode(mode: PowerMode) {
         ),
     };
 
-    // Primary path on Windows 10/11 (especially Modern Standby laptops):
-    // call powrprof.dll!PowerSetActiveOverlayScheme directly.
+    // Windows 11 Power Mode overlays ONLY take effect when the active base power plan is
+    // `Balanced` (`381b4222-...`). Switch base plan to Balanced first if needed.
     let mut overlay_ok = false;
     unsafe {
         if let Ok(hmod) = windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::w!("powrprof.dll")) {
+            if query_active_base_scheme() != Some(GUID_SCHEME_BALANCED) {
+                if let Some(proc_fn) = windows::Win32::System::LibraryLoader::GetProcAddress(
+                    hmod,
+                    windows::core::s!("PowerSetActiveScheme"),
+                ) {
+                    let set_scheme: SetActiveSchemeFn = std::mem::transmute(proc_fn);
+                    let code = set_scheme(std::ptr::null(), &GUID_SCHEME_BALANCED);
+                    if code == 0 {
+                        info!("switched base Windows power plan to Balanced for Power Mode overlay");
+                    } else {
+                        warn!(code, "PowerSetActiveScheme(Balanced) returned non-zero");
+                    }
+                }
+            }
             if let Some(proc_fn) = windows::Win32::System::LibraryLoader::GetProcAddress(
                 hmod,
                 windows::core::s!("PowerSetActiveOverlayScheme"),

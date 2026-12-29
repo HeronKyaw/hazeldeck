@@ -811,11 +811,16 @@ impl DockManager {
                             inst.visible = false;
                         }
                     } else {
-                        let should_tuck = (inst.auto_hide || (inst.smart_auto_hide && inst.occluded))
-                            && !inst.mouse_inside
-                            && !inst.drag_active
-                            && !PreviewPopup::is_mouse_inside()
-                            && !cursor_in_dock_zone(inst);
+                        let want_autohide =
+                            inst.auto_hide || (inst.smart_auto_hide && inst.occluded);
+                        let currently_revealed = inst.visible
+                            && !inst.hidden_for_autohide
+                            && inst.hide_progress.target < 0.5;
+                        let keep_revealed = inst.mouse_inside
+                            || inst.drag_active
+                            || PreviewPopup::is_mouse_inside()
+                            || (currently_revealed && cursor_in_dock_zone(inst));
+                        let should_tuck = want_autohide && !keep_revealed;
                         let target_hide = if should_tuck { 1.0 } else { 0.0 };
                         inst.hidden_for_autohide = should_tuck;
                         if !inst.visible {
@@ -843,11 +848,9 @@ impl DockManager {
                             inst.bg_height_px,
                         );
                         let bg_changed = prev_bg_rect != new_bg_rect;
-                        let launcher_covers =
-                            super::launcher::LauncherSurface::is_fullscreen_visible_on(&mon.id);
                         let was_visible = inst.visible;
                         unsafe {
-                            if !was_visible && !launcher_covers {
+                            if !was_visible {
                                 let _ = ShowWindow(inst.bg_hwnd, SW_SHOWNOACTIVATE);
                                 let _ = ShowWindow(inst.hwnd, SW_SHOWNOACTIVATE);
                                 inst.visible = true;
@@ -2123,6 +2126,9 @@ unsafe extern "system" fn dock_wndproc(
                     DOCK_STATE.with(|cell| {
                         if let Some(shared) = cell.borrow_mut().as_mut() {
                             if let Some(inst) = shared.instances.get_mut(&raw) {
+                                if inst.hidden_for_autohide && inst.hide_progress.target > 0.5 {
+                                    return;
+                                }
                                 let in_zone = cursor_in_dock_zone(inst);
                                 if in_zone {
                                     // Cursor is either on the Dock or in the bottom-margin strip

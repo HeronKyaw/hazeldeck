@@ -2,7 +2,9 @@
 ; Build with: iscc installer\hazeldeck.iss
 
 #define MyAppName "HazelDeck"
-#define MyAppVersion "1.0.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "1.0.0"
+#endif
 #define MyAppPublisher "HazelDeck"
 #define MyAppURL "https://github.com/HeronKyaw/hazeldeck"
 #define MyAppExeName "hazeldeck.exe"

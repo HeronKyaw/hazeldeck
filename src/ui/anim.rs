@@ -1,6 +1,47 @@
 #![allow(dead_code)]
 
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+
+use windows::Win32::Foundation::BOOL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+};
+
+use crate::config::ReducedMotionMode;
+
+static REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
+
+/// Queries Windows "Show animations" (`SPI_GETCLIENTAREAANIMATION`) and applies the user's
+/// `ReducedMotionMode` override. Call on startup, `WM_SETTINGCHANGE`, and config reload.
+pub fn refresh_reduced_motion(mode: ReducedMotionMode) {
+    let reduced = match mode {
+        ReducedMotionMode::Always => true,
+        ReducedMotionMode::Never => false,
+        ReducedMotionMode::System => !query_windows_animations_enabled(),
+    };
+    REDUCED_MOTION.store(reduced, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn is_reduced_motion() -> bool {
+    REDUCED_MOTION.load(Ordering::Relaxed)
+}
+
+fn query_windows_animations_enabled() -> bool {
+    let mut enabled = BOOL(1);
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut BOOL).cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+    };
+    if ok { enabled.as_bool() } else { true }
+}
 
 /// Critically-damped / under-damped spring for smooth UI motion (magnification, sliders, bounce).
 #[derive(Debug, Clone, Copy)]
@@ -54,6 +95,11 @@ impl Spring {
 
     /// Advances the spring by `dt` seconds. Returns `true` if still moving.
     pub fn step(&mut self, dt: f32) -> bool {
+        if is_reduced_motion() {
+            self.value = self.target;
+            self.velocity = 0.0;
+            return false;
+        }
         let dt = dt.clamp(0.001, 0.033);
         let force = -self.stiffness * (self.value - self.target);
         let damper = -self.damping * self.velocity;
@@ -98,12 +144,16 @@ impl Tween {
     pub fn start(&mut self, from: f32, to: f32, duration_secs: f32) {
         self.from = from;
         self.to = to;
-        self.elapsed = 0.0;
         self.duration = duration_secs.max(0.01);
+        self.elapsed = if is_reduced_motion() { self.duration } else { 0.0 };
     }
 
     /// Advances tween by `dt` seconds. Returns `true` while still animating.
     pub fn step(&mut self, dt: f32) -> bool {
+        if is_reduced_motion() {
+            self.elapsed = self.duration;
+            return false;
+        }
         if self.elapsed >= self.duration {
             return false;
         }
@@ -184,5 +234,23 @@ mod tests {
         tw.step(0.05);
         assert!(!tw.is_active());
         assert_eq!(tw.value(), 1.0);
+    }
+
+    #[test]
+    fn reduced_motion_snaps_springs_and_tweens_immediately() {
+        refresh_reduced_motion(ReducedMotionMode::Always);
+        assert!(is_reduced_motion());
+        let mut s = Spring::snappy(0.0);
+        s.set_target(1.0);
+        assert!(!s.step(1.0 / 60.0));
+        assert_eq!(s.value, 1.0);
+
+        let mut tw = Tween::settled(0.0);
+        tw.start(0.0, 1.0, 0.25);
+        assert!(!tw.is_active());
+        assert_eq!(tw.value(), 1.0);
+
+        refresh_reduced_motion(ReducedMotionMode::Never);
+        assert!(!is_reduced_motion());
     }
 }

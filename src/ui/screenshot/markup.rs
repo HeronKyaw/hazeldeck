@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ROUNDED_RECT, ID2D1Bitmap, ID2D1HwndRenderTarget,
+    D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1Bitmap, ID2D1HwndRenderTarget,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -19,13 +19,13 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_RETURN,
+    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, IDC_ARROW, IDC_CROSS, IDC_HAND, KillTimer,
     LoadCursorW, RegisterClassW, SW_SHOW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow,
-    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::w;
 
@@ -51,8 +51,12 @@ const MARKUP_ANIM_TIMER_ID: usize = 89;
 pub enum MarkupTool {
     Arrow,
     Rect,
+    Pen,
     Highlight,
+    Blur,
     Redact,
+    Callout,
+    Text,
     Crop,
 }
 
@@ -74,6 +78,11 @@ enum Annotation {
         color: [u8; 4],
         stroke_px: f32,
     },
+    Pen {
+        points: Vec<(f32, f32)>,
+        color: [u8; 4],
+        stroke_px: f32,
+    },
     Highlight {
         x0: f32,
         y0: f32,
@@ -81,11 +90,31 @@ enum Annotation {
         y1: f32,
         color: [u8; 4],
     },
+    Blur {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+    },
     Redact {
         x0: f32,
         y0: f32,
         x1: f32,
         y1: f32,
+    },
+    Callout {
+        x: f32,
+        y: f32,
+        number: u32,
+        color: [u8; 4],
+        radius_px: f32,
+    },
+    Text {
+        x: f32,
+        y: f32,
+        text: String,
+        color: [u8; 4],
+        scale: u32,
     },
 }
 
@@ -132,6 +161,10 @@ struct MarkupState {
     dragging: bool,
     drag_start_img: (f32, f32),
     drag_cur_img: (f32, f32),
+    pen_points: Vec<(f32, f32)>,
+    next_callout_num: u32,
+    active_text_pos: Option<(f32, f32)>,
+    active_text_buf: String,
     hovered_btn: Option<ToolbarHit>,
     hover_anim: f32,
     confirm_delete: bool,
@@ -251,6 +284,10 @@ pub fn open_markup_editor(
         dragging: false,
         drag_start_img: (0.0, 0.0),
         drag_cur_img: (0.0, 0.0),
+        pen_points: Vec::new(),
+        next_callout_num: 1,
+        active_text_pos: None,
+        active_text_buf: String::new(),
         hovered_btn: None,
         hover_anim: 0.0,
         confirm_delete: false,
@@ -444,8 +481,12 @@ impl MarkupState {
             let tools = [
                 (MarkupTool::Arrow, '\u{E72A}', "Arrow"),
                 (MarkupTool::Rect, '\u{F16B}', "Box"),
+                (MarkupTool::Pen, '\u{ED63}', "Pen"),
                 (MarkupTool::Highlight, '\u{E7E6}', "Highlight"),
+                (MarkupTool::Blur, '\u{E890}', "Blur"),
                 (MarkupTool::Redact, '\u{ED1A}', "Redact"),
+                (MarkupTool::Callout, '\u{E8EC}', "Step"),
+                (MarkupTool::Text, '\u{E8D2}', "Text"),
                 (MarkupTool::Crop, '\u{E7A8}', "Crop"),
             ];
             let mut x = 14.0f32;
@@ -455,14 +496,14 @@ impl MarkupState {
                 let r = D2D_RECT_F {
                     left: x,
                     top: btn_y,
-                    right: x + 34.0,
+                    right: x + 32.0,
                     bottom: btn_y + btn_h,
                 };
                 let active = self.active_tool == tool;
                 let hovered = self.hovered_btn == Some(ToolbarHit::Tool(tool));
                 self.paint_icon_btn(rt, r, glyph, active, hovered, false);
                 self.toolbar_hits.push((r, ToolbarHit::Tool(tool)));
-                x += 38.0;
+                x += 35.0;
             }
 
             // Color swatches
@@ -707,12 +748,40 @@ impl MarkupState {
                             );
                         }
                     }
+                    MarkupTool::Pen => {
+                        if self.pen_points.len() >= 2 {
+                            let color = SWATCHES[self.active_color_idx % SWATCHES.len()];
+                            let stroke = (self.image.width.max(self.image.height) as f32 / 260.0)
+                                .clamp(3.0, 10.0);
+                            let preview = Annotation::Pen {
+                                points: self.pen_points.clone(),
+                                color,
+                                stroke_px: stroke,
+                            };
+                            self.paint_annotation(rt, &preview);
+                        }
+                    }
                     other => {
                         if let Some(preview) = self.make_annotation(other, sx, sy, cx, cy) {
                             self.paint_annotation(rt, &preview);
                         }
                     }
                 }
+            }
+
+            // Draw active in-progress text entry preview
+            if let Some((tx, ty)) = self.active_text_pos {
+                let color = SWATCHES[self.active_color_idx % SWATCHES.len()];
+                let preview_text = format!("{}|", self.active_text_buf);
+                let scale = (self.image.width.max(self.image.height) / 480).clamp(2, 5);
+                let preview = Annotation::Text {
+                    x: tx,
+                    y: ty,
+                    text: preview_text,
+                    color,
+                    scale,
+                };
+                self.paint_annotation(rt, &preview);
             }
 
             if let Err(err) = rt.EndDraw(None, None) {
@@ -816,15 +885,16 @@ impl MarkupState {
                 y1,
                 color,
             }),
+            MarkupTool::Blur => Some(Annotation::Blur { x0, y0, x1, y1 }),
             MarkupTool::Redact => Some(Annotation::Redact { x0, y0, x1, y1 }),
-            MarkupTool::Crop => None,
+            MarkupTool::Pen | MarkupTool::Callout | MarkupTool::Text | MarkupTool::Crop => None,
         }
     }
 
     unsafe fn paint_annotation(&self, rt: &ID2D1HwndRenderTarget, ann: &Annotation) {
         let scale = (self.canvas_rect_dip.right - self.canvas_rect_dip.left)
             / self.image.width.max(1) as f32;
-        match *ann {
+        match ann {
             Annotation::Arrow {
                 x0,
                 y0,
@@ -833,6 +903,7 @@ impl MarkupState {
                 color,
                 stroke_px,
             } => {
+                let (x0, y0, x1, y1, color, stroke_px) = (*x0, *y0, *x1, *y1, *color, *stroke_px);
                 let (dx0, dy0) = self.image_to_dip(x0, y0);
                 let (dx1, dy1) = self.image_to_dip(x1, y1);
                 let c = bgra_to_rgba(color, 1.0);
@@ -883,6 +954,7 @@ impl MarkupState {
                 color,
                 stroke_px,
             } => {
+                let (x0, y0, x1, y1, color, stroke_px) = (*x0, *y0, *x1, *y1, *color, *stroke_px);
                 let (dx0, dy0) = self.image_to_dip(x0.min(x1), y0.min(y1));
                 let (dx1, dy1) = self.image_to_dip(x0.max(x1), y0.max(y1));
                 let c = bgra_to_rgba(color, 1.0);
@@ -914,6 +986,7 @@ impl MarkupState {
                 y1,
                 color,
             } => {
+                let (x0, y0, x1, y1, color) = (*x0, *y0, *x1, *y1, *color);
                 let (dx0, dy0) = self.image_to_dip(x0.min(x1), y0.min(y1));
                 let (dx1, dy1) = self.image_to_dip(x0.max(x1), y0.max(y1));
                 let c = bgra_to_rgba(color, 0.34);
@@ -935,9 +1008,59 @@ impl MarkupState {
                     }
                 }
             }
+            Annotation::Pen {
+                points,
+                color,
+                stroke_px,
+            } => {
+                let c = bgra_to_rgba(*color, 1.0);
+                if let Ok(b) = unsafe { rt.CreateSolidColorBrush(&to_d2d_color(c), None) } {
+                    let sw = (*stroke_px * scale).clamp(2.0, 8.0);
+                    for pair in points.windows(2) {
+                        let (dx0, dy0) = self.image_to_dip(pair[0].0, pair[0].1);
+                        let (dx1, dy1) = self.image_to_dip(pair[1].0, pair[1].1);
+                        unsafe {
+                            rt.DrawLine(
+                                D2D_POINT_2F { x: dx0, y: dy0 },
+                                D2D_POINT_2F { x: dx1, y: dy1 },
+                                &b,
+                                sw,
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+            Annotation::Blur { x0, y0, x1, y1 } => {
+                let (dx0, dy0) = self.image_to_dip(x0.min(*x1), y0.min(*y1));
+                let (dx1, dy1) = self.image_to_dip(x0.max(*x1), y0.max(*y1));
+                let c = ColorRgba {
+                    r: 0.72,
+                    g: 0.78,
+                    b: 0.88,
+                    a: 0.42,
+                };
+                if let Ok(b) = unsafe { rt.CreateSolidColorBrush(&to_d2d_color(c), None) } {
+                    unsafe {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: dx0,
+                                    top: dy0,
+                                    right: dx1,
+                                    bottom: dy1,
+                                },
+                                radiusX: 4.0,
+                                radiusY: 4.0,
+                            },
+                            &b,
+                        );
+                    }
+                }
+            }
             Annotation::Redact { x0, y0, x1, y1 } => {
-                let (dx0, dy0) = self.image_to_dip(x0.min(x1), y0.min(y1));
-                let (dx1, dy1) = self.image_to_dip(x0.max(x1), y0.max(y1));
+                let (dx0, dy0) = self.image_to_dip(x0.min(*x1), y0.min(*y1));
+                let (dx1, dy1) = self.image_to_dip(x0.max(*x1), y0.max(*y1));
                 let c = ColorRgba {
                     r: 0.08,
                     g: 0.09,
@@ -958,6 +1081,121 @@ impl MarkupState {
                     }
                 }
             }
+            Annotation::Callout {
+                x,
+                y,
+                number,
+                color,
+                radius_px,
+            } => {
+                let (dx, dy) = self.image_to_dip(*x, *y);
+                let r = (*radius_px * scale).clamp(11.0, 22.0);
+                let c = bgra_to_rgba(*color, 1.0);
+                if let Ok(bg) = unsafe { rt.CreateSolidColorBrush(&to_d2d_color(c), None) } {
+                    unsafe {
+                        rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: dx, y: dy },
+                                radiusX: r,
+                                radiusY: r,
+                            },
+                            &bg,
+                        );
+                    }
+                }
+                if let Ok(wb) = unsafe {
+                    rt.CreateSolidColorBrush(
+                        &to_d2d_color(ColorRgba::from_argb(0xFFFFFFFF)),
+                        None,
+                    )
+                } {
+                    unsafe {
+                        rt.DrawEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: dx, y: dy },
+                                radiusX: r,
+                                radiusY: r,
+                            },
+                            &wb,
+                            1.8,
+                            None,
+                        );
+                        let num_w: Vec<u16> = number.to_string().encode_utf16().collect();
+                        rt.DrawText(
+                            &num_w,
+                            &self.label_fmt,
+                            &D2D_RECT_F {
+                                left: dx - r,
+                                top: dy - r,
+                                right: dx + r,
+                                bottom: dy + r,
+                            },
+                            &wb,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+            }
+            Annotation::Text {
+                x,
+                y,
+                text,
+                color,
+                scale: txt_scale,
+            } => {
+                let (dx, dy) = self.image_to_dip(*x, *y);
+                let est_w = (text.chars().count() as f32 * (*txt_scale as f32 * 5.8 * scale)
+                    + 18.0)
+                    .max(44.0);
+                let est_h = (*txt_scale as f32 * 9.0 * scale + 10.0).max(24.0);
+                if let Ok(bg) = unsafe {
+                    rt.CreateSolidColorBrush(
+                        &to_d2d_color(ColorRgba {
+                            r: 0.06,
+                            g: 0.07,
+                            b: 0.09,
+                            a: 0.78,
+                        }),
+                        None,
+                    )
+                } {
+                    unsafe {
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: dx - 6.0,
+                                    top: dy - 4.0,
+                                    right: dx + est_w,
+                                    bottom: dy + est_h,
+                                },
+                                radiusX: 5.0,
+                                radiusY: 5.0,
+                            },
+                            &bg,
+                        );
+                    }
+                }
+                let c = bgra_to_rgba(*color, 1.0);
+                if let Ok(fg) = unsafe { rt.CreateSolidColorBrush(&to_d2d_color(c), None) } {
+                    let txt_w: Vec<u16> = text.encode_utf16().collect();
+                    unsafe {
+                        rt.DrawText(
+                            &txt_w,
+                            &self.label_fmt,
+                            &D2D_RECT_F {
+                                left: dx,
+                                top: dy - 2.0,
+                                right: dx + est_w - 6.0,
+                                bottom: dy + est_h,
+                            },
+                            &fg,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -974,7 +1212,7 @@ fn bgra_to_rgba(bgra: [u8; 4], alpha: f32) -> ColorRgba {
 /// Software-bakes an annotation directly onto `img.bgra` (premultiplied BGRA8) for lossless
 /// clipboard & PNG/JPEG export.
 fn bake_annotation(img: &mut CapturedImage, ann: &Annotation) {
-    match *ann {
+    match ann {
         Annotation::Arrow {
             x0,
             y0,
@@ -983,6 +1221,7 @@ fn bake_annotation(img: &mut CapturedImage, ann: &Annotation) {
             color,
             stroke_px,
         } => {
+            let (x0, y0, x1, y1, color, stroke_px) = (*x0, *y0, *x1, *y1, *color, *stroke_px);
             draw_thick_line(img, x0, y0, x1, y1, stroke_px, color);
             let angle = (y1 - y0).atan2(x1 - x0);
             let head = (stroke_px * 4.5).max(16.0);
@@ -1015,6 +1254,7 @@ fn bake_annotation(img: &mut CapturedImage, ann: &Annotation) {
             color,
             stroke_px,
         } => {
+            let (x0, y0, x1, y1, color, stroke_px) = (*x0, *y0, *x1, *y1, *color, *stroke_px);
             let lx = x0.min(x1);
             let rx = x0.max(x1);
             let ty = y0.min(y1);
@@ -1024,6 +1264,23 @@ fn bake_annotation(img: &mut CapturedImage, ann: &Annotation) {
             draw_thick_line(img, lx, ty, lx, by, stroke_px, color);
             draw_thick_line(img, rx, ty, rx, by, stroke_px, color);
         }
+        Annotation::Pen {
+            points,
+            color,
+            stroke_px,
+        } => {
+            for pair in points.windows(2) {
+                draw_thick_line(
+                    img,
+                    pair[0].0,
+                    pair[0].1,
+                    pair[1].0,
+                    pair[1].1,
+                    *stroke_px,
+                    *color,
+                );
+            }
+        }
         Annotation::Highlight {
             x0,
             y0,
@@ -1031,6 +1288,7 @@ fn bake_annotation(img: &mut CapturedImage, ann: &Annotation) {
             y1,
             color,
         } => {
+            let (x0, y0, x1, y1, color) = (*x0, *y0, *x1, *y1, *color);
             let lx = x0.min(x1).max(0.0) as u32;
             let rx = x0.max(x1).min(img.width as f32) as u32;
             let ty = y0.min(y1).max(0.0) as u32;
@@ -1047,7 +1305,33 @@ fn bake_annotation(img: &mut CapturedImage, ann: &Annotation) {
                 }
             }
         }
+        Annotation::Blur { x0, y0, x1, y1 } => {
+            let lx = x0.min(*x1).max(0.0) as u32;
+            let rx = x0.max(*x1).min(img.width as f32) as u32;
+            let ty = y0.min(*y1).max(0.0) as u32;
+            let by = y0.max(*y1).min(img.height as f32) as u32;
+            bake_box_blur(img, lx, ty, rx, by, 8);
+        }
+        Annotation::Callout {
+            x,
+            y,
+            number,
+            color,
+            radius_px,
+        } => {
+            bake_callout_badge(img, *x, *y, *number, *color, *radius_px);
+        }
+        Annotation::Text {
+            x,
+            y,
+            text,
+            color,
+            scale,
+        } => {
+            bake_bitmap_text(img, *x as i32, *y as i32, text, *color, (*scale).max(2));
+        }
         Annotation::Redact { x0, y0, x1, y1 } => {
+            let (x0, y0, x1, y1) = (*x0, *y0, *x1, *y1);
             let lx = x0.min(x1).max(0.0) as u32;
             let rx = x0.max(x1).min(img.width as f32) as u32;
             let ty = y0.min(y1).max(0.0) as u32;
@@ -1192,7 +1476,18 @@ unsafe extern "system" fn markup_wndproc(
                 let x = px_to_dip(x_px, s.dpi);
                 let y = px_to_dip(y_px, s.dpi);
                 if s.dragging {
-                    s.drag_cur_img = s.dip_to_image(x, y);
+                    let pt = s.dip_to_image(x, y);
+                    s.drag_cur_img = pt;
+                    if s.active_tool == MarkupTool::Pen {
+                        let push = s
+                            .pen_points
+                            .last()
+                            .map(|last| (pt.0 - last.0).hypot(pt.1 - last.1) >= 2.5)
+                            .unwrap_or(true);
+                        if push {
+                            s.pen_points.push(pt);
+                        }
+                    }
                     return true;
                 }
                 let hit = s
@@ -1310,9 +1605,47 @@ unsafe extern "system" fn markup_wndproc(
                 }
                 if rect_contains(s.canvas_rect_dip, x, y) {
                     let p = s.dip_to_image(x, y);
+                    if s.active_tool == MarkupTool::Callout {
+                        let color = SWATCHES[s.active_color_idx % SWATCHES.len()];
+                        let radius =
+                            (s.image.width.max(s.image.height) as f32 / 64.0).clamp(16.0, 32.0);
+                        let num = s.next_callout_num;
+                        s.next_callout_num += 1;
+                        s.annotations.push(Annotation::Callout {
+                            x: p.0,
+                            y: p.1,
+                            number: num,
+                            color,
+                            radius_px: radius,
+                        });
+                        return ClickRes::Repaint;
+                    }
+                    if s.active_tool == MarkupTool::Text {
+                        if let Some((old_x, old_y)) = s.active_text_pos.take() {
+                            let committed = std::mem::take(&mut s.active_text_buf);
+                            if !committed.trim().is_empty() {
+                                let color = SWATCHES[s.active_color_idx % SWATCHES.len()];
+                                let scale = (s.image.width.max(s.image.height) / 480).clamp(2, 5);
+                                s.annotations.push(Annotation::Text {
+                                    x: old_x,
+                                    y: old_y,
+                                    text: committed,
+                                    color,
+                                    scale,
+                                });
+                            }
+                        }
+                        s.active_text_pos = Some(p);
+                        s.active_text_buf.clear();
+                        return ClickRes::Repaint;
+                    }
                     s.dragging = true;
                     s.drag_start_img = p;
                     s.drag_cur_img = p;
+                    if s.active_tool == MarkupTool::Pen {
+                        s.pen_points.clear();
+                        s.pen_points.push(p);
+                    }
                     return ClickRes::StartDrag;
                 }
                 ClickRes::None
@@ -1341,7 +1674,19 @@ unsafe extern "system" fn markup_wndproc(
                 s.dragging = false;
                 let (x0, y0) = s.drag_start_img;
                 let (x1, y1) = s.drag_cur_img;
-                if (x1 - x0).hypot(y1 - y0) >= 4.0 {
+                if s.active_tool == MarkupTool::Pen {
+                    let pts = std::mem::take(&mut s.pen_points);
+                    if pts.len() >= 2 {
+                        let color = SWATCHES[s.active_color_idx % SWATCHES.len()];
+                        let stroke = (s.image.width.max(s.image.height) as f32 / 260.0)
+                            .clamp(3.0, 10.0);
+                        s.annotations.push(Annotation::Pen {
+                            points: pts,
+                            color,
+                            stroke_px: stroke,
+                        });
+                    }
+                } else if (x1 - x0).hypot(y1 - y0) >= 4.0 {
                     if s.active_tool == MarkupTool::Crop {
                         s.apply_crop(x0, y0, x1, y1);
                     } else if let Some(ann) = s.make_annotation(s.active_tool, x0, y0, x1, y1) {
@@ -1362,8 +1707,13 @@ unsafe extern "system" fn markup_wndproc(
             let vk = wparam.0 as u16;
             let ctrl = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
             if vk == VK_ESCAPE.0 {
-                let canceled_confirm = MARKUP_STATE.with(|cell| {
+                let canceled_inner = MARKUP_STATE.with(|cell| {
                     if let Some(s) = cell.borrow_mut().as_mut() {
+                        if s.active_text_pos.is_some() {
+                            s.active_text_pos = None;
+                            s.active_text_buf.clear();
+                            return true;
+                        }
                         if s.confirm_delete {
                             s.confirm_delete = false;
                             return true;
@@ -1371,7 +1721,7 @@ unsafe extern "system" fn markup_wndproc(
                     }
                     false
                 });
-                if canceled_confirm {
+                if canceled_inner {
                     unsafe {
                         let _ = InvalidateRect(hwnd, None, false);
                     }
@@ -1379,6 +1729,23 @@ unsafe extern "system" fn markup_wndproc(
                     close_markup_editor();
                 }
                 return LRESULT(0);
+            }
+            if vk == VK_BACK.0 {
+                let handled = MARKUP_STATE.with(|cell| {
+                    if let Some(s) = cell.borrow_mut().as_mut() {
+                        if s.active_text_pos.is_some() {
+                            s.active_text_buf.pop();
+                            return true;
+                        }
+                    }
+                    false
+                });
+                if handled {
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    return LRESULT(0);
+                }
             }
             if vk == VK_DELETE.0 {
                 MARKUP_STATE.with(|cell| {
@@ -1414,6 +1781,21 @@ unsafe extern "system" fn markup_wndproc(
                     return (true, false);
                 }
                 if vk == VK_RETURN.0 {
+                    if let Some((tx, ty)) = s.active_text_pos.take() {
+                        let committed = std::mem::take(&mut s.active_text_buf);
+                        if !committed.trim().is_empty() {
+                            let color = SWATCHES[s.active_color_idx % SWATCHES.len()];
+                            let scale = (s.image.width.max(s.image.height) / 480).clamp(2, 5);
+                            s.annotations.push(Annotation::Text {
+                                x: tx,
+                                y: ty,
+                                text: committed,
+                                color,
+                                scale,
+                            });
+                        }
+                        return (true, false);
+                    }
                     s.do_save();
                     s.do_copy();
                     return (true, false);
@@ -1429,6 +1811,28 @@ unsafe extern "system" fn markup_wndproc(
             }
             LRESULT(0)
         }
+        WM_CHAR => {
+            let ch_u32 = wparam.0 as u32;
+            if ch_u32 >= 32 && ch_u32 != 127 {
+                let repaint = MARKUP_STATE.with(|cell| {
+                    if let Some(s) = cell.borrow_mut().as_mut() {
+                        if s.active_text_pos.is_some() && s.active_text_buf.len() < 80 {
+                            if let Some(ch) = char::from_u32(ch_u32) {
+                                s.active_text_buf.push(ch);
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                });
+                if repaint {
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_CLOSE => {
             close_markup_editor();
             LRESULT(0)
@@ -1440,5 +1844,273 @@ unsafe extern "system" fn markup_wndproc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+
+/// Two-pass separable box blur over `[lx..rx, ty..by)` in BGRA8.
+fn bake_box_blur(img: &mut CapturedImage, lx: u32, ty: u32, rx: u32, by: u32, radius: u32) {
+    if lx >= rx || ty >= by || radius == 0 {
+        return;
+    }
+    let w = img.width as usize;
+    let rw = (rx - lx) as usize;
+    let rh = (by - ty) as usize;
+    let mut temp = vec![0u8; rw * rh * 4];
+    let r = radius as i32;
+
+    // Horizontal pass
+    for y in 0..rh {
+        let py = ty as usize + y;
+        for x in 0..rw {
+            let mut sum = [0u32; 4];
+            let mut cnt = 0u32;
+            for dx in -r..=r {
+                let sx = (x as i32 + dx).clamp(0, rw as i32 - 1) as usize;
+                let idx = (py * w + (lx as usize + sx)) * 4;
+                for c in 0..4 {
+                    sum[c] += img.bgra[idx + c] as u32;
+                }
+                cnt += 1;
+            }
+            let dst = (y * rw + x) * 4;
+            for c in 0..4 {
+                temp[dst + c] = (sum[c] / cnt) as u8;
+            }
+        }
+    }
+
+    // Vertical pass
+    for y in 0..rh {
+        let py = ty as usize + y;
+        for x in 0..rw {
+            let mut sum = [0u32; 4];
+            let mut cnt = 0u32;
+            for dy in -r..=r {
+                let sy = (y as i32 + dy).clamp(0, rh as i32 - 1) as usize;
+                let src = (sy * rw + x) * 4;
+                for c in 0..4 {
+                    sum[c] += temp[src + c] as u32;
+                }
+                cnt += 1;
+            }
+            let idx = (py * w + (lx as usize + x)) * 4;
+            for c in 0..4 {
+                img.bgra[idx + c] = (sum[c] / cnt) as u8;
+            }
+        }
+    }
+}
+
+/// Bakes a numbered step callout circle with white rim and centered digits.
+fn bake_callout_badge(
+    img: &mut CapturedImage,
+    cx: f32,
+    cy: f32,
+    number: u32,
+    color: [u8; 4],
+    radius_px: f32,
+) {
+    let r = radius_px.max(10.0);
+    let r_out = r + 2.0;
+    let x0 = (cx - r_out - 1.0).floor().max(0.0) as u32;
+    let x1 = (cx + r_out + 1.0).ceil().min(img.width as f32) as u32;
+    let y0 = (cy - r_out - 1.0).floor().max(0.0) as u32;
+    let y1 = (cy + r_out + 1.0).ceil().min(img.height as f32) as u32;
+    let white = [255u8, 255u8, 255u8, 255u8];
+
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let d = ((px as f32 - cx).powi(2) + (py as f32 - cy).powi(2)).sqrt();
+            if d <= r_out {
+                let idx = ((py as usize) * (img.width as usize) + (px as usize)) * 4;
+                let px_col = if d >= r - 1.5 { white } else { color };
+                img.bgra[idx..idx + 4].copy_from_slice(&px_col);
+            }
+        }
+    }
+
+    let label = number.to_string();
+    let scale = ((r / 7.0).round() as u32).clamp(2, 5);
+    let char_w = (6 * scale) as i32;
+    let text_w = label.len() as i32 * char_w - scale as i32;
+    let text_h = (7 * scale) as i32;
+    bake_bitmap_text_raw(
+        img,
+        cx.round() as i32 - text_w / 2,
+        cy.round() as i32 - text_h / 2,
+        &label,
+        white,
+        scale,
+    );
+}
+
+/// Bakes a readable dark pill + 5x7 uppercase/ASCII bitmap text onto `img.bgra`.
+fn bake_bitmap_text(
+    img: &mut CapturedImage,
+    x: i32,
+    y: i32,
+    text: &str,
+    color: [u8; 4],
+    scale: u32,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let s = scale.max(1) as i32;
+    let pad = s * 3;
+    let tw = (text.chars().count() as i32) * 6 * s;
+    let th = 7 * s;
+    let lx = (x - pad).max(0) as u32;
+    let ty = (y - pad).max(0) as u32;
+    let rx = (x + tw + pad).min(img.width as i32).max(0) as u32;
+    let by = (y + th + pad).min(img.height as i32).max(0) as u32;
+
+    for py in ty..by {
+        for px in lx..rx {
+            let idx = ((py as usize) * (img.width as usize) + (px as usize)) * 4;
+            for c in 0..3 {
+                img.bgra[idx + c] = ((img.bgra[idx + c] as f32) * 0.25 + 16.0 * 0.75) as u8;
+            }
+        }
+    }
+    bake_bitmap_text_raw(img, x, y, text, color, scale);
+}
+
+fn bake_bitmap_text_raw(
+    img: &mut CapturedImage,
+    x: i32,
+    y: i32,
+    text: &str,
+    color: [u8; 4],
+    scale: u32,
+) {
+    let s = scale.max(1) as i32;
+    let mut cx = x;
+    for ch in text.chars() {
+        let rows = glyph_5x7(ch.to_ascii_uppercase());
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..5 {
+                if (bits >> (4 - rx)) & 1 == 1 {
+                    for sy in 0..s {
+                        for sx in 0..s {
+                            let px = cx + rx * s + sx;
+                            let py = y + (ry as i32) * s + sy;
+                            if px >= 0
+                                && py >= 0
+                                && (px as u32) < img.width
+                                && (py as u32) < img.height
+                            {
+                                let idx =
+                                    ((py as usize) * (img.width as usize) + (px as usize)) * 4;
+                                img.bgra[idx..idx + 4].copy_from_slice(&color);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += 6 * s;
+    }
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b11100],
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        ':' => [0b00000, 0b01100, 0b01100, 0b00000, 0b01100, 0b01100, 0b00000],
+        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
+        '?' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b00000, 0b00100],
+        '/' => [0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b00000, 0b00000],
+        _ => [0; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bake_pen_blur_callout_and_text_modify_pixels_safely() {
+        let mut img = CapturedImage {
+            width: 64,
+            height: 64,
+            bgra: vec![20u8; 64 * 64 * 4],
+        };
+        let red = [0x44, 0x3B, 0xEF, 0xFF];
+        bake_annotation(
+            &mut img,
+            &Annotation::Pen {
+                points: vec![(4.0, 4.0), (20.0, 20.0), (30.0, 10.0)],
+                color: red,
+                stroke_px: 3.0,
+            },
+        );
+        bake_annotation(
+            &mut img,
+            &Annotation::Blur {
+                x0: 2.0,
+                y0: 2.0,
+                x1: 32.0,
+                y1: 32.0,
+            },
+        );
+        bake_annotation(
+            &mut img,
+            &Annotation::Callout {
+                x: 45.0,
+                y: 45.0,
+                number: 1,
+                color: red,
+                radius_px: 12.0,
+            },
+        );
+        bake_annotation(
+            &mut img,
+            &Annotation::Text {
+                x: 6.0,
+                y: 44.0,
+                text: "HI".to_string(),
+                color: [255, 255, 255, 255],
+                scale: 2,
+            },
+        );
+        assert!(img.bgra.iter().any(|&b| b != 20));
     }
 }

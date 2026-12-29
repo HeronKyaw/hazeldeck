@@ -2,6 +2,7 @@ mod model;
 mod paint;
 mod tab_appearance;
 mod tab_calendar;
+mod tab_daily_log;
 mod tab_dock;
 mod tab_general;
 mod tab_notifications;
@@ -18,7 +19,7 @@ use crossbeam_channel::bounded;
 use tracing::{info, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
-use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1HwndRenderTarget};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     IDWriteTextFormat,
@@ -27,7 +28,7 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTS
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK,
-    VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_RETURN, VK_TAB,
+    VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, HICON, HTBOTTOM, HTBOTTOMLEFT,
@@ -38,8 +39,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCPAINT, WM_PAINT,
-    WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WM_SETCURSOR, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, w};
 
@@ -100,6 +101,8 @@ enum HitAction {
     DropdownOption(&'static str, usize),
     StepperDec(&'static str),
     StepperInc(&'static str),
+    HotkeyRecord(&'static str),
+    HotkeyClear(&'static str),
     ActionBtn(ActionKind),
     SetNotifPosition(NotificationPosition),
     CalStartAdd(CalendarProvider),
@@ -141,6 +144,7 @@ struct SettingsState {
     icon_fmt: IDWriteTextFormat,
     icon_sm_fmt: IDWriteTextFormat,
     target: Option<ID2D1HwndRenderTarget>,
+    brand_icon: Option<ID2D1Bitmap>,
     dpi: u32,
     width_px: u32,
     height_px: u32,
@@ -166,6 +170,7 @@ struct SettingsState {
     switch_anim: HashMap<&'static str, f32>,
     sidebar_pill_y: Spring,
     open_dropdown: Option<OpenDropdown>,
+    recording_hotkey: Option<&'static str>,
     save_flash_secs: f32,
 }
 
@@ -187,6 +192,10 @@ impl SettingsWindow {
 
     pub fn open_calendar(d2d: D2dContext, bus: EventBus, state: &ShellState, config_path: PathBuf) {
         Self::open_with_tab(d2d, bus, state, config_path, SettingsTab::Calendar);
+    }
+
+    pub fn open_daily_log(d2d: D2dContext, bus: EventBus, state: &ShellState, config_path: PathBuf) {
+        Self::open_with_tab(d2d, bus, state, config_path, SettingsTab::DailyLog);
     }
 
     fn open_with_tab(
@@ -389,6 +398,7 @@ impl SettingsWindow {
                 icon_fmt,
                 icon_sm_fmt,
                 target: None,
+                brand_icon: None,
                 dpi: mon.dpi,
                 width_px: w_px as u32,
                 height_px: h_px as u32,
@@ -414,6 +424,7 @@ impl SettingsWindow {
                 switch_anim: HashMap::new(),
                 sidebar_pill_y: Spring::snappy(init_pill_y),
                 open_dropdown: None,
+                recording_hotkey: None,
                 save_flash_secs: 0.0,
             });
         });
@@ -460,6 +471,7 @@ impl SettingsWindow {
         SETTINGS_STATE.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
                 st.target = None;
+                st.brand_icon = None;
                 unsafe {
                     let _ = InvalidateRect(st.hwnd, None, false);
                 }
@@ -834,9 +846,95 @@ unsafe extern "system" fn settings_wndproc(
             }
             LRESULT(0)
         }
-        WM_KEYDOWN => {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             let vk = wparam.0 as u16;
             let ctrl_down = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+            let alt_down = unsafe { (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
+            let shift_down = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
+            let win_down = unsafe {
+                ((GetKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0)
+                    || ((GetKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0)
+            };
+
+            // If currently recording a hotkey binding, capture the combo here before normal shortcuts.
+            let rec_save: Option<(bool, Option<(EventBus, Config)>)> = SETTINGS_STATE.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let st = borrow.as_mut()?;
+                let key = st.recording_hotkey?;
+                if vk == VK_ESCAPE.0 {
+                    st.recording_hotkey = None;
+                    st.status_note = Some("Hotkey recording cancelled".to_string());
+                    return Some((true, None));
+                }
+                if (vk == VK_BACK.0 || vk == VK_DELETE.0)
+                    && !ctrl_down
+                    && !alt_down
+                    && !shift_down
+                    && !win_down
+                {
+                    if key == "hotkeys.recovery" {
+                        st.status_note = Some("Recovery hotkey cannot be cleared".to_string());
+                        st.recording_hotkey = None;
+                        return Some((true, None));
+                    }
+                    if let Some(row) = find_row_by_key(key, &st.config) {
+                        if let SettingControl::Hotkey { set, .. } = row.control {
+                            set(&mut st.config, String::new());
+                            st.recording_hotkey = None;
+                            let saved = commit_instant_save(st, Some("Hotkey unbound".to_string()));
+                            return Some((true, Some(saved)));
+                        }
+                    }
+                    st.recording_hotkey = None;
+                    return Some((true, None));
+                }
+                if let Some(formatted) = crate::platform::hotkey::format_hotkey_from_vk(
+                    ctrl_down,
+                    alt_down,
+                    shift_down,
+                    win_down,
+                    vk as u32,
+                ) {
+                    let all_bindings = model::all_hotkey_bindings(&st.config);
+                    if let Some(conflict) = crate::platform::hotkey::check_hotkey_conflict(
+                        key,
+                        &formatted,
+                        &all_bindings,
+                    ) {
+                        st.status_note = Some(format!("{formatted}: {conflict}"));
+                        return Some((true, None));
+                    }
+                    if let Some(row) = find_row_by_key(key, &st.config) {
+                        if let SettingControl::Hotkey { set, .. } = row.control {
+                            set(&mut st.config, formatted.clone());
+                            st.recording_hotkey = None;
+                            let saved = commit_instant_save(
+                                st,
+                                Some(format!("Hotkey set to {formatted}")),
+                            );
+                            return Some((true, Some(saved)));
+                        }
+                    }
+                    st.recording_hotkey = None;
+                    return Some((true, None));
+                }
+                // Bare modifier pressed while recording — swallow without exiting recording mode.
+                Some((false, None))
+            });
+            if let Some((repaint, to_save)) = rec_save {
+                if let Some((bus, cfg)) = to_save {
+                    bus.emit(ShellEvent::Ui(UiAction::SaveConfig(Box::new(cfg))));
+                }
+                if repaint {
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+                return LRESULT(0);
+            }
+            if msg == WM_SYSKEYDOWN {
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
 
             if ctrl_down && vk == b'F' as u16 {
                 let repaint = SETTINGS_STATE.with(|cell| {
@@ -1386,6 +1484,45 @@ unsafe extern "system" fn settings_wndproc(
                             }
                             return PostClick::None;
                         }
+                        HitAction::HotkeyRecord(key) => {
+                            st.search_focused = false;
+                            st.open_dropdown = None;
+                            if st.recording_hotkey == Some(key) {
+                                st.recording_hotkey = None;
+                                st.status_note = None;
+                            } else {
+                                st.recording_hotkey = Some(key);
+                                st.status_note = Some(
+                                    "Press a new shortcut (Backspace to unbind, Esc to cancel)"
+                                        .to_string(),
+                                );
+                            }
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            return PostClick::None;
+                        }
+                        HitAction::HotkeyClear(key) => {
+                            if key != "hotkeys.recovery" {
+                                if let Some(row) = find_row_by_key(key, &st.config) {
+                                    if let SettingControl::Hotkey { set, .. } = row.control {
+                                        set(&mut st.config, String::new());
+                                        if st.recording_hotkey == Some(key) {
+                                            st.recording_hotkey = None;
+                                        }
+                                        let (bus, cfg) = commit_instant_save(
+                                            st,
+                                            Some("Hotkey unbound".to_string()),
+                                        );
+                                        unsafe {
+                                            let _ = InvalidateRect(hwnd, None, false);
+                                        }
+                                        return PostClick::Save(bus, cfg);
+                                    }
+                                }
+                            }
+                            return PostClick::None;
+                        }
                         HitAction::ActionBtn(ActionKind::RestoreTaskbarNow) => {
                             st.status_note = Some("Stock Windows taskbar restored".to_string());
                             unsafe {
@@ -1413,6 +1550,20 @@ unsafe extern "system" fn settings_wndproc(
                             }
                             return PostClick::None;
                         }
+                        HitAction::ActionBtn(ActionKind::OpenDailyLogFile) => {
+                            let dlog_path =
+                                crate::daily_log::daily_log_path_for_config(&st.config_path);
+                            if !dlog_path.exists() {
+                                let _ = crate::daily_log::DailyLogStore::default()
+                                    .save_atomic(&dlog_path);
+                            }
+                            crate::platform::win_events::launch_path(&dlog_path.to_string_lossy());
+                            st.status_note = Some("Opened daily_log.toml".to_string());
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            return PostClick::None;
+                        }
                         HitAction::ActionBtn(ActionKind::OpenLogsFolder) => {
                             if let Ok(paths) = crate::config::ConfigPaths::resolve() {
                                 let _ = std::fs::create_dir_all(&paths.log_dir);
@@ -1425,6 +1576,104 @@ unsafe extern "system" fn settings_wndproc(
                                 }
                             }
                             return PostClick::None;
+                        }
+                        HitAction::ActionBtn(ActionKind::CheckForUpdates) => {
+                            st.status_note = Some("Checking GitHub Releases...".to_string());
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            std::thread::spawn(|| {
+                                match crate::platform::updater::check_for_updates(env!(
+                                    "CARGO_PKG_VERSION"
+                                )) {
+                                    Ok(crate::platform::updater::UpdateCheckResult::UpdateAvailable {
+                                        latest,
+                                        url,
+                                    }) => {
+                                        tracing::info!(%latest, %url, "HazelDeck update available");
+                                        crate::platform::win_events::launch_path(&url);
+                                    }
+                                    Ok(crate::platform::updater::UpdateCheckResult::UpToDate {
+                                        current,
+                                    }) => {
+                                        tracing::info!(%current, "HazelDeck is up to date");
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(error = %err, "update check failed");
+                                        crate::platform::win_events::launch_path(
+                                            crate::platform::updater::RELEASES_WEB_URL,
+                                        );
+                                    }
+                                }
+                            });
+                            return PostClick::None;
+                        }
+                        HitAction::ActionBtn(ActionKind::ExportDiagnostics) => {
+                            if let Ok(paths) = crate::config::ConfigPaths::resolve() {
+                                let monitors = crate::platform::monitors::enumerate_monitors();
+                                match crate::platform::diagnostics::export_diagnostics_bundle(
+                                    &paths.log_dir,
+                                    &st.config,
+                                    &monitors,
+                                ) {
+                                    Ok(out_path) => {
+                                        let _ = std::process::Command::new("explorer.exe")
+                                            .arg(format!("/select,{}", out_path.display()))
+                                            .spawn();
+                                        st.status_note =
+                                            Some("Exported hazeldeck-diagnostics.txt".to_string());
+                                    }
+                                    Err(err) => {
+                                        st.status_note =
+                                            Some(format!("Diagnostics failed: {err}"));
+                                    }
+                                }
+                                unsafe {
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
+                            }
+                            return PostClick::None;
+                        }
+                        HitAction::ActionBtn(ActionKind::BackupConfig) => {
+                            let backup_path = st.config_path.with_extension("backup.toml");
+                            match crate::config::write_atomic(&backup_path, &st.config) {
+                                Ok(()) => {
+                                    let _ = std::process::Command::new("explorer.exe")
+                                        .arg(format!("/select,{}", backup_path.display()))
+                                        .spawn();
+                                    st.status_note =
+                                        Some("Saved config.backup.toml".to_string());
+                                }
+                                Err(err) => {
+                                    st.status_note = Some(format!("Backup failed: {err}"));
+                                }
+                            }
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            return PostClick::None;
+                        }
+                        HitAction::ActionBtn(ActionKind::ShowWelcomeGuide) => {
+                            st.bus.emit(ShellEvent::Ui(UiAction::ShowOnboarding));
+                            st.status_note = Some("Opened Welcome Guide".to_string());
+                            unsafe {
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            return PostClick::None;
+                        }
+                        HitAction::ActionBtn(ActionKind::ResetAllSettings) => {
+                            let pinned = st.config.dock.pinned_apps.clone();
+                            let folders = st.config.dock.pinned_folders.clone();
+                            let mut fresh = Config::default();
+                            fresh.dock.pinned_apps = pinned;
+                            fresh.dock.pinned_folders = folders;
+                            fresh.general.onboarding_completed = true;
+                            st.config = fresh;
+                            let (bus, cfg) = commit_instant_save(
+                                st,
+                                Some("All settings reset to defaults (pins kept)".to_string()),
+                            );
+                            return PostClick::Save(bus, cfg);
                         }
                         HitAction::SetNotifPosition(pos) => {
                             st.config.notifications.position = pos;

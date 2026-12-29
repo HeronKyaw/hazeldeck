@@ -34,6 +34,27 @@ pub fn dpi_to_bucket(dpi: u32) -> u32 {
     }
 }
 
+/// Decodes HazelDeck's own embedded full-color application icon (resource ID 1)
+/// into premultiplied BGRA pixels at `size_px × size_px`.
+pub fn decode_embedded_app_icon(size_px: i32) -> Option<IconData> {
+    unsafe {
+        let hinstance = GetModuleHandleW(None).ok()?;
+        let handle = LoadImageW(
+            hinstance,
+            PCWSTR(1 as *const u16),
+            IMAGE_ICON,
+            size_px,
+            size_px,
+            LR_DEFAULTCOLOR,
+        )
+        .ok()?;
+        let hicon = HICON(handle.0);
+        let data = hicon_to_premultiplied_bgra(hicon, "hazeldeck", 96);
+        let _ = DestroyIcon(hicon);
+        data
+    }
+}
+
 /// Bounded LRU cache of decoded premultiplied BGRA icons keyed by `(app_key, dpi_bucket)`.
 pub struct IconCache {
     capacity: usize,
@@ -188,11 +209,10 @@ fn extract_exe_icon_bgra(exe_path: &str, app_key: &str, dpi_bucket: u32) -> Opti
         }
     }
 
-    // If a legacy pinned MSIX WindowsApps .exe path no longer exists (e.g. after a Store update),
-    // resolve it to its durable `shell:AppsFolder\<AUMID>` URI so its icon still loads.
-    if crate::platform::win_events::is_windows_apps_package_path(exe_path)
-        && !std::path::Path::new(exe_path).exists()
-    {
+    // For MSIX/Store WindowsApps .exe paths (e.g. Phone Link, iCloud, WhatsApp), resolve to
+    // their `shell:AppsFolder\<AUMID>` URI first so we extract the crisp packaged app icon
+    // instead of hitting WindowsApps ACLs or a generic exe icon.
+    if crate::platform::win_events::is_windows_apps_package_path(exe_path) {
         if let Some(shell_uri) =
             crate::platform::win_events::resolve_windows_apps_to_shell_uri(exe_path)
         {

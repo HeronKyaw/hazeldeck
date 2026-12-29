@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 use tracing::{info, warn};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -11,11 +11,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, GetForegroundWindow, HHOOK, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
 };
 
 use crate::ipc::{EventBus, ShellEvent, SwitcherEvent, UiAction};
+
+/// Sentinel `dwExtraInfo` tag on HazelDeck's own `SendInput` events so we can distinguish
+/// them from foreign injected keys (e.g. Explorer replacements like RustyFiles suppressing
+/// the Start Menu after intercepting `Win+E`).
+const HAZELDECK_INJECTED_TAG: usize = 0x485A_444B;
 
 static SWITCHER_ENABLED: AtomicBool = AtomicBool::new(true);
 static SWITCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -24,12 +30,13 @@ static VOLUME_STEP_PERCENT: AtomicU32 = AtomicU32::new(2);
 static REPLACE_WIN_KEY: AtomicBool = AtomicBool::new(true);
 static WIN_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_COMBO_USED: AtomicBool = AtomicBool::new(false);
+static WIN_DOWN_FG_HWND: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
     static KBD_BUS: RefCell<Option<EventBus>> = const { RefCell::new(None) };
 }
 
-/// Ultra-fast low-level keyboard hook for intercepting solo `Win` (App Launcher),
+/// Ultra-fast low-level keyboard hook for intercepting solo `Win` (Spotlight Search),
 /// `Alt+Tab` / `Alt+\`` (Switcher), and hardware volume keys without allocations.
 pub struct KeyboardHook {
     hook: HHOOK,
@@ -50,6 +57,7 @@ impl KeyboardHook {
         REPLACE_WIN_KEY.store(replace_win_key, Ordering::Release);
         WIN_KEY_DOWN.store(false, Ordering::Release);
         WIN_COMBO_USED.store(false, Ordering::Release);
+        WIN_DOWN_FG_HWND.store(0, Ordering::Release);
 
         KBD_BUS.with(|cell| {
             *cell.borrow_mut() = Some(bus);
@@ -89,6 +97,7 @@ impl KeyboardHook {
         if !replace_win_key {
             WIN_KEY_DOWN.store(false, Ordering::Release);
             WIN_COMBO_USED.store(false, Ordering::Release);
+            WIN_DOWN_FG_HWND.store(0, Ordering::Release);
         }
     }
 }
@@ -117,6 +126,7 @@ pub fn reset_transient_keys() {
     SWITCHER_ACTIVE.store(false, Ordering::Release);
     WIN_KEY_DOWN.store(false, Ordering::Release);
     WIN_COMBO_USED.store(false, Ordering::Release);
+    WIN_DOWN_FG_HWND.store(0, Ordering::Release);
 }
 
 #[inline]
@@ -136,7 +146,7 @@ fn suppress_stock_start_menu() {
                     wScan: 0,
                     dwFlags: KEYBD_EVENT_FLAGS(0),
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: HAZELDECK_INJECTED_TAG,
                 },
             },
         },
@@ -148,7 +158,7 @@ fn suppress_stock_start_menu() {
                     wScan: 0,
                     dwFlags: KEYEVENTF_KEYUP,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: HAZELDECK_INJECTED_TAG,
                 },
             },
         },
@@ -184,7 +194,10 @@ fn process_win_key_transition(
             false
         }
     } else {
-        if *win_down && is_keydown {
+        // Treat either keydown OR keyup of a non-Win key while Win is held as a Win+<key> combo.
+        // Third-party hooks installed ahead of HazelDeck (e.g. RustyFiles intercepting Win+E) may
+        // swallow the keydown while allowing keyup through.
+        if *win_down && (is_keydown || is_keyup) {
             *combo_used = true;
         }
         false
@@ -207,11 +220,25 @@ unsafe extern "system" fn low_level_kbd_proc(
     let vk = kb.vkCode as u16;
     let is_injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0;
 
-    // 0. Replace solo Windows key tap with HazelDeck App Launcher while keeping all Win+<key> combos,
+    // 0. Replace solo Windows key tap with HazelDeck Spotlight Search while keeping all Win+<key> combos,
     //    and intercept Win+P to show HazelDeck's Display Projection overlay instead of DisplaySwitch.
-    if !is_injected {
+    if is_injected {
+        // If another keyboard hook / hotkey utility (e.g. RustyFiles replacing Explorer's Win+E)
+        // swallowed the combo key and injected a dummy key (such as 0xFF/Ctrl/Shift) to suppress
+        // the stock Start Menu while Win is held, mark the Win chord as consumed so releasing Win
+        // does not spuriously open HazelDeck Spotlight Search.
+        let is_win = vk == VK_LWIN.0 || vk == VK_RWIN.0;
+        if kb.dwExtraInfo != HAZELDECK_INJECTED_TAG
+            && !is_win
+            && WIN_KEY_DOWN.load(Ordering::Acquire)
+            && (is_keydown || is_keyup)
+        {
+            WIN_COMBO_USED.store(true, Ordering::Release);
+        }
+    } else {
         let mut win_down = WIN_KEY_DOWN.load(Ordering::Acquire);
         let mut combo_used = WIN_COMBO_USED.load(Ordering::Acquire);
+        let was_win_down = win_down;
 
         if win_down && is_keydown && vk == b'P' as u16 {
             WIN_COMBO_USED.store(true, Ordering::Release);
@@ -278,13 +305,27 @@ unsafe extern "system" fn low_level_kbd_proc(
         }
 
         if REPLACE_WIN_KEY.load(Ordering::Acquire) {
-            let trigger_launcher = process_win_key_transition(
+            let mut trigger_launcher = process_win_key_transition(
                 vk,
                 is_keydown,
                 is_keyup,
                 &mut win_down,
                 &mut combo_used,
             );
+            if !was_win_down && win_down {
+                let fg = unsafe { GetForegroundWindow().0 as isize };
+                WIN_DOWN_FG_HWND.store(fg, Ordering::Release);
+            } else if trigger_launcher {
+                let down_fg = WIN_DOWN_FG_HWND.swap(0, Ordering::AcqRel);
+                let cur_fg = unsafe { GetForegroundWindow().0 as isize };
+                if down_fg != 0 && cur_fg != 0 && cur_fg != down_fg {
+                    // Another app (e.g. RustyFiles launched via Win+E) took foreground focus
+                    // while Win was held down — do not treat Win release as a solo tap.
+                    trigger_launcher = false;
+                }
+            } else if was_win_down && !win_down {
+                WIN_DOWN_FG_HWND.store(0, Ordering::Release);
+            }
             WIN_KEY_DOWN.store(win_down, Ordering::Release);
             WIN_COMBO_USED.store(combo_used, Ordering::Release);
 
@@ -292,7 +333,7 @@ unsafe extern "system" fn low_level_kbd_proc(
                 suppress_stock_start_menu();
                 KBD_BUS.with(|cell| {
                     if let Some(bus) = cell.borrow().as_ref() {
-                        bus.emit(ShellEvent::Ui(UiAction::ToggleLauncher));
+                        bus.emit(ShellEvent::Ui(UiAction::ToggleSearch));
                     }
                 });
                 // Let the Win keyup pass through after the dummy key so Windows modifier state stays clean.
@@ -307,6 +348,12 @@ unsafe extern "system" fn low_level_kbd_proc(
                 &mut win_down,
                 &mut combo_used,
             );
+            if !was_win_down && win_down {
+                let fg = unsafe { GetForegroundWindow().0 as isize };
+                WIN_DOWN_FG_HWND.store(fg, Ordering::Release);
+            } else if was_win_down && !win_down {
+                WIN_DOWN_FG_HWND.store(0, Ordering::Release);
+            }
             WIN_KEY_DOWN.store(win_down, Ordering::Release);
             WIN_COMBO_USED.store(combo_used, Ordering::Release);
         }
@@ -394,7 +441,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn solo_win_tap_triggers_launcher_but_win_combo_does_not() {
+    fn solo_win_tap_triggers_search_but_win_combo_does_not() {
         let mut down = false;
         let mut combo = false;
 
@@ -412,5 +459,10 @@ mod tests {
         // Right Win solo tap also triggers launcher
         assert!(!process_win_key_transition(VK_RWIN.0, true, false, &mut down, &mut combo));
         assert!(process_win_key_transition(VK_RWIN.0, false, true, &mut down, &mut combo));
+
+        // Swallowed keydown (e.g. RustyFiles hook swallows 'E' keydown on Win+E, only 'E' keyup arrives)
+        assert!(!process_win_key_transition(VK_LWIN.0, true, false, &mut down, &mut combo));
+        assert!(!process_win_key_transition(b'E' as u16, false, true, &mut down, &mut combo));
+        assert!(!process_win_key_transition(VK_LWIN.0, false, true, &mut down, &mut combo));
     }
 }
