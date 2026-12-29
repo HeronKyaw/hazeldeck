@@ -546,9 +546,14 @@ pub(super) unsafe fn paint_language_popover(rt: &ID2D1HwndRenderTarget, st: &mut
         } else {
             pal.card.as_ref()
         };
+        let fg = if layout.is_active {
+            pal.accent_fg.as_ref().or(pal.tp.as_ref())
+        } else {
+            pal.tp.as_ref()
+        };
         unsafe {
             draw_card(rt, rect, bg, pal.border.as_ref());
-            if let Some(pb) = pal.tp.as_ref() {
+            if let Some(pb) = fg {
                 draw_text(
                     rt,
                     &layout.short_code,
