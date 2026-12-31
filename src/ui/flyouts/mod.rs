@@ -46,7 +46,9 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, UpdateWindow,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
@@ -1144,9 +1146,13 @@ impl TopBarFlyouts {
             st.height_tween = Tween::settled(st.height_dip);
             st.target_left_px = left;
             st.target_top_px = top;
-            st.open_tween.start(0.0, 1.0, 0.16);
+            st.open_tween.start(0.0, 1.0, 0.20);
             st.anim_clock.reset();
-            let slide_px = dip_to_px(12, st.dpi);
+            let slide_px = if super::anim::is_reduced_motion() {
+                0
+            } else {
+                dip_to_px(flyout_slide_dip(st.height_dip), st.dpi)
+            };
             Some((st.hwnd, left, top - slide_px, w_px, h_px))
         });
 
@@ -1157,6 +1163,17 @@ impl TopBarFlyouts {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
                 let _ = SetFocus(hwnd);
+                let _ = InvalidateRect(hwnd, None, false);
+                let _ = UpdateWindow(hwnd);
+            }
+            // Reset the animation clock after the synchronous first paint so heavy flyouts
+            // (e.g., Calendar) don't lose the start of their drop tween to D2D resize/paint.
+            FLYOUT_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.anim_clock.reset();
+                }
+            });
+            unsafe {
                 let _ = SetTimer(hwnd, FLYOUT_PULSE_TIMER_ID, 16, None);
                 if mode == FlyoutMode::Calendar {
                     let _ = SetTimer(hwnd, FLYOUT_CLOCK_TIMER_ID, 1000, None);
@@ -1168,7 +1185,6 @@ impl TopBarFlyouts {
                 } else {
                     let _ = KillTimer(hwnd, FLYOUT_TRAY_REFRESH_TIMER_ID);
                 }
-                let _ = InvalidateRect(hwnd, None, false);
             }
         }
     }
@@ -1426,6 +1442,10 @@ fn resize_flyout_for_mode(st: &mut FlyoutState) -> Option<(i32, i32, i32, i32)> 
     Some((left, top, w_px, h_px))
 }
 
+fn flyout_slide_dip(height_dip: f32) -> i32 {
+    (height_dip * 0.035).round().clamp(14.0, 22.0) as i32
+}
+
 fn slider_fraction(x_dip: f32, rect: (f32, f32, f32, f32)) -> f32 {
     let w = (rect.2 - rect.0).max(1.0);
     ((x_dip - rect.0) / w).clamp(0.0, 1.0)
@@ -1485,10 +1505,11 @@ unsafe extern "system" fn flyout_wndproc(
                         return (false, false, None, None);
                     };
                     let dt = st.anim_clock.tick_dt();
+                    let open_was_active = st.open_tween.is_active();
                     let open_active = st.open_tween.step(dt);
-                    let slide_pos = if open_active || st.open_tween.value() < 1.0 {
+                    let slide_pos = if open_was_active {
                         let t = st.open_tween.value().clamp(0.0, 1.0);
-                        let slide_px = dip_to_px(12, st.dpi) as f32;
+                        let slide_px = dip_to_px(flyout_slide_dip(st.height_dip), st.dpi) as f32;
                         let cur_top = st.target_top_px - ((1.0 - t) * slide_px).round() as i32;
                         Some((st.target_left_px, cur_top))
                     } else {

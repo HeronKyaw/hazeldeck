@@ -2,6 +2,13 @@
 
 All notable changes to **HazelDeck** are documented in this file.
 
+## [1.1.1] - 2026-12-31
+
+### Changed
+- **Independent Per-Toast Fluent Windows**: Reworked native floating toast notifications (`src/ui/toast.rs`) from a single shared container window into up to 5 independent Acrylic glass pill windows with per-toast slide-in animations, subtle hover lift, and no nested card borders.
+- **Multi-Line & Expandable Long Notifications**: Added DirectWrite word-wrapping with ellipsis truncation for long titles and bodies, plus a **"Show more" / "Show less"** pill toggle (and right-click toggle) that expands notifications up to 360 DIP tall, pauses auto-dismiss while expanded, and supports mouse-wheel scrolling with a slim scrollbar for very long messages.
+- **Smoother Top Bar Flyout Open Animation**: Scaled flyout drop-in slide distance proportionally to flyout height (`14–22 DIP`, respecting Reduced Motion) over a `200 ms` ease-out tween, and synced the initial paint (`UpdateWindow`) before starting the animation clock so heavier flyouts like Calendar animate smoothly from frame one.
+
 ## [1.1.0] - 2026-12-30
 
 ### Added
